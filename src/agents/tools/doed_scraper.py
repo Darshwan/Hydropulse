@@ -12,12 +12,14 @@ import hashlib
 import json
 import logging
 import random
+import re
 import sqlite3
 import uuid
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 from playwright.async_api import Error as PlaywrightError
@@ -43,6 +45,10 @@ DEFAULT_USER_AGENTS = [
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 13_6_6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
 ]
+
+RESEARCH_USER_AGENT = (
+    "Mozilla/5.0 (compatible; HydroPulse-Academic-Research; +https://doed.gov.np/)"
+)
 
 
 def _utc_now() -> datetime:
@@ -232,7 +238,7 @@ class IncrementalLicenseStore:
             FROM emitted_signals e
             LEFT JOIN processed_signals p ON p.signal_id = e.signal_id
             WHERE p.signal_id IS NULL
-            ORDER BY e.emitted_at ASC
+            ORDER BY e.emitted_at DESC
         """
         params: tuple[Any, ...] = ()
         if limit is not None:
@@ -282,6 +288,8 @@ class DoEDScraper:
         self.timeout_ms = timeout_ms
         self.max_retries = max_retries
         self.headless = headless
+        self.min_navigation_delay_seconds = 2.0
+        self._last_navigation_monotonic: float | None = None
         self.store = IncrementalLicenseStore(sqlite_path)
 
     async def scrape_and_emit_signals(self) -> list[dict[str, Any]]:
@@ -333,14 +341,19 @@ class DoEDScraper:
             try:
                 context = await browser.new_context(
                     ignore_https_errors=True,
-                    user_agent=random.choice(DEFAULT_USER_AGENTS),
+                    user_agent=RESEARCH_USER_AGENT,
                     viewport={"width": 1366, "height": 768},
                     locale="en-US",
                 )
                 page = await context.new_page()
                 await _apply_stealth_async(page)
 
-                await page.goto(self.portal_url, wait_until="domcontentloaded", timeout=self.timeout_ms)
+                await self._goto_with_compliance(
+                    page,
+                    self.portal_url,
+                    wait_until="domcontentloaded",
+                    timeout=self.timeout_ms,
+                )
                 await page.wait_for_timeout(1200)
 
                 rows = await self._extract_table_rows(page)
@@ -352,30 +365,75 @@ class DoEDScraper:
             finally:
                 await browser.close()
 
+    async def _goto_with_compliance(self, page: Any, url: str, **kwargs: Any) -> None:
+        """Navigate while enforcing the minimum delay between consecutive requests."""
+
+        if self._last_navigation_monotonic is not None:
+            elapsed = monotonic() - self._last_navigation_monotonic
+            remaining = self.min_navigation_delay_seconds - elapsed
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+
+        await page.goto(url, **kwargs)
+        self._last_navigation_monotonic = monotonic()
+
     async def _extract_table_rows(self, page: Any) -> list[dict[str, Any]]:
         return await page.evaluate(
             """
             () => {
               const out = [];
-              const table = document.querySelector('table');
-              if (!table) return out;
+                            const tables = Array.from(document.querySelectorAll('table'));
+                            if (!tables.length) return out;
 
-              const headers = Array.from(table.querySelectorAll('thead th')).map((th, index) => {
-                const text = (th.textContent || '').trim();
-                return text || `column_${index}`;
-              });
+                            const scoreTable = (table) => {
+                                const trCount = table.querySelectorAll('tr').length;
+                                const sample = (table.innerText || '').toLowerCase();
+                                let score = trCount;
+                                if (/project|capacity|river|license|permit|mw|date/.test(sample)) score += 200;
+                                if (table.querySelectorAll('tbody tr').length >= 5) score += 100;
+                                return score;
+                            };
 
-              const bodyRows = table.querySelectorAll('tbody tr');
-              bodyRows.forEach((tr) => {
-                const cells = Array.from(tr.querySelectorAll('td')).map(td => (td.textContent || '').trim());
-                if (!cells.length || cells.every(c => !c)) return;
+                            const table = tables.sort((a, b) => scoreTable(b) - scoreTable(a))[0];
 
-                const row = {};
-                cells.forEach((cell, idx) => {
-                  row[headers[idx] || `column_${idx}`] = cell;
-                });
-                out.push(row);
-              });
+                            const bodyRows = Array.from(table.querySelectorAll('tbody tr'));
+                            if (!bodyRows.length) return out;
+
+                            let headers = Array.from(table.querySelectorAll('thead th')).map((th, index) => {
+                                const text = (th.textContent || '').trim();
+                                return text || `column_${index}`;
+                            });
+
+                            const hasMeaningfulHeaders = headers.length > 0 && headers.some(h => !/^column_\\d+$/i.test(h));
+                            let dataRows = bodyRows;
+
+                            // Many DoED pages put header labels in the first tbody row instead of thead.
+                            if (!hasMeaningfulHeaders) {
+                                const firstRowCells = Array.from(bodyRows[0].querySelectorAll('td')).map(td => (td.textContent || '').trim());
+                                const firstRowLooksLikeHeader = firstRowCells.some(cell => /project|capacity|river|decision|validity|promoter|district|vdc|license|permit|mw/i.test(cell));
+                                if (firstRowCells.length && firstRowLooksLikeHeader) {
+                                    headers = firstRowCells.map((cell, index) => cell || `column_${index}`);
+                                    dataRows = bodyRows.slice(1);
+                                } else if (firstRowCells.length) {
+                                    headers = firstRowCells.map((_, index) => `column_${index}`);
+                                }
+                            }
+
+                            dataRows.forEach((tr) => {
+                                const cells = Array.from(tr.querySelectorAll('td')).map(td => (td.textContent || '').trim());
+                                if (!cells.length || cells.every(c => !c)) return;
+
+                                // Skip rows that look like repeated column header rows.
+                                const first = (cells[0] || '').toLowerCase();
+                                const second = (cells[1] || '').toLowerCase();
+                                if ((first === 's no' || first === 's.no' || first === 'sn') && second === 'project') return;
+
+                                const row = {};
+                                cells.forEach((cell, idx) => {
+                                    row[headers[idx] || `column_${idx}`] = cell;
+                                });
+                                out.push(row);
+                            });
 
               return out;
             }
@@ -429,6 +487,22 @@ def _is_transient_ssl_error(exc: Exception) -> bool:
 def _parse_row_to_license_record(row: dict[str, Any], source_url: str) -> LicenseRecord | None:
     normalized_row = {_normalize_text(k).lower(): _normalize_text(v) for k, v in row.items()}
 
+    if _contains_canceled_status(normalized_row):
+        return None
+
+    # Column-based fallback for pages like /pages/clhydromorethan1
+    project_col = _pick_value(normalized_row, ["column_1"])
+    capacity_col = _pick_value(normalized_row, ["column_2", "capacity (mw)", "capacity(mw)"])
+    river_col = _pick_value(normalized_row, ["column_3"])
+    decision_date_col = _pick_value(normalized_row, ["column_5", "isuue date", "issue date"])
+    validity_col = _pick_value(normalized_row, ["column_6", "validity"])
+    promoter_col = _pick_value(normalized_row, ["column_7", "promoter", "name and address of promoter"])
+    district_col = _pick_value(normalized_row, ["column_13", "vdc/district"])
+    lat_start_col = _pick_value(normalized_row, ["column_9"])
+    lat_end_col = _pick_value(normalized_row, ["column_10"])
+    lon_start_col = _pick_value(normalized_row, ["column_11"])
+    lon_end_col = _pick_value(normalized_row, ["column_12"])
+
     project_name = _pick_value(normalized_row, ["project", "project name", "title", "name"])
     location = _pick_value(normalized_row, ["location", "district", "country", "site"])
     license_type = _pick_value(normalized_row, ["license type", "permit type", "type"])
@@ -438,17 +512,68 @@ def _parse_row_to_license_record(row: dict[str, Any], source_url: str) -> Licens
 
     if not project_name:
         project_name = _pick_value(normalized_row, ["description", "details", "summary"])
+    if not project_name and project_col:
+        project_name = project_col
+    project_name = _english_project_name(project_name)
     if not license_type:
         license_type = "unspecified_license"
+    if license_type == "unspecified_license" and "clhydromorethan1" in source_url.lower():
+        license_type = "construction_license"
     if not location:
         location = "unknown"
+    if location == "unknown" and district_col:
+        location = district_col
+    if location == "unknown" and river_col:
+        location = river_col
     if not authority:
         authority = "DoED"
     if not issued_date:
         issued_date = "unknown"
+    if issued_date == "unknown" and decision_date_col:
+        issued_date = decision_date_col
 
     if not project_name:
         return None
+
+    metadata = dict(row)
+    if capacity_col:
+        metadata["capacity_mw"] = capacity_col
+    if promoter_col:
+        metadata["promoter"] = promoter_col
+    if validity_col:
+        metadata["valid_until"] = validity_col
+
+    lat_raw = _pick_value(normalized_row, ["latitude", "latitude n", "latitiude n", "lat", "gps latitude"])
+    lon_raw = _pick_value(
+        normalized_row,
+        ["longitude", "longitude e", "longitiude e", "lon", "gps longitude", "column_12", "column_11"],
+    )
+
+    if not lat_raw:
+        lat_raw = lat_start_col or lat_end_col
+    if not lon_raw:
+        lon_raw = lon_start_col or lon_end_col
+
+    lat_raw, lon_raw = _select_nepal_coordinate_pair(
+        lat_raw,
+        lon_raw,
+        [lat_start_col, lat_end_col],
+        [lon_start_col, lon_end_col, _pick_value(normalized_row, ["vdc/district", "column_12", "column_11"])],
+    )
+
+    lat_sanitized = _sanitize_coordinate_text(lat_raw)
+    lon_sanitized = _sanitize_coordinate_text(lon_raw)
+    lat_decimal = _coordinate_to_decimal(lat_sanitized)
+    lon_decimal = _coordinate_to_decimal(lon_sanitized)
+
+    if lat_sanitized:
+        metadata["latitude_sanitized"] = lat_sanitized
+    if lon_sanitized:
+        metadata["longitude_sanitized"] = lon_sanitized
+    if lat_decimal is not None:
+        metadata["latitude_decimal"] = lat_decimal
+    if lon_decimal is not None:
+        metadata["longitude_decimal"] = lon_decimal
 
     return LicenseRecord(
         project_name=project_name,
@@ -458,7 +583,7 @@ def _parse_row_to_license_record(row: dict[str, Any], source_url: str) -> Licens
         authority=authority,
         license_number=license_number,
         source_url=source_url,
-        metadata=row,
+        metadata=metadata,
     )
 
 
@@ -467,6 +592,109 @@ def _pick_value(row: dict[str, str], key_candidates: list[str]) -> str:
         if candidate in row and row[candidate]:
             return row[candidate]
     return ""
+
+
+def _contains_canceled_status(row: dict[str, str]) -> bool:
+    status_text = " ".join(
+        [
+            _pick_value(row, ["status"]),
+            _pick_value(row, ["remark", "remarks"]),
+            _pick_value(row, ["validity"]),
+            _pick_value(row, ["decision"]),
+        ]
+    ).lower()
+    if not status_text:
+        status_text = " ".join(v for v in row.values() if isinstance(v, str)).lower()
+    return any(token in status_text for token in ["cancel", "cancelled", "canceled", "रद्द"])
+
+
+def _english_project_name(value: str) -> str:
+    text = _normalize_text(value)
+    if not text:
+        return ""
+
+    if re.search(r"[A-Za-z]", text):
+        return text
+
+    # If text is fully Nepali/non-Latin and lacks English tokens, skip it.
+    return ""
+
+
+def _sanitize_coordinate_text(value: str) -> str:
+    text = _normalize_text(value)
+    if not text:
+        return ""
+
+    # DoED often uses lowercase 'o' instead of degree symbol.
+    text = re.sub(r"(?<=\d)\s*[oO]\s*(?=\d)", "°", text)
+    text = text.replace("º", "°")
+    return text
+
+
+def _coordinate_to_decimal(value: str) -> float | None:
+    text = _normalize_text(value)
+    if not text:
+        return None
+
+    decimal_match = re.search(r"[-+]?\d+(?:\.\d+)?", text)
+    if "°" not in text and decimal_match:
+        try:
+            return float(decimal_match.group(0))
+        except ValueError:
+            return None
+
+    dms_match = re.search(
+        r"(?P<deg>\d+(?:\.\d+)?)\s*[°]\s*(?P<min>\d+(?:\.\d+)?)?\s*['’′]?\s*(?P<sec>\d+(?:\.\d+)?)?\s*[\"”″]?\s*(?P<hem>[NSEW])?",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if not dms_match:
+        return None
+
+    deg = float(dms_match.group("deg"))
+    minute = float(dms_match.group("min") or 0)
+    second = float(dms_match.group("sec") or 0)
+    hem = (dms_match.group("hem") or "").upper()
+    decimal = deg + (minute / 60) + (second / 3600)
+    if hem in {"S", "W"}:
+        decimal *= -1
+    return round(decimal, 7)
+
+
+def _select_nepal_coordinate_pair(
+    lat_raw: str,
+    lon_raw: str,
+    lat_candidates: list[str],
+    lon_candidates: list[str],
+) -> tuple[str, str]:
+    """Select best lat/lon strings for Nepal when source columns are shifted."""
+
+    def _first_in_range(candidates: list[str], low: float, high: float) -> str:
+        for candidate in candidates:
+            value = _coordinate_to_decimal(_sanitize_coordinate_text(candidate))
+            if value is None:
+                continue
+            if low <= abs(value) <= high:
+                return candidate
+        return ""
+
+    selected_lat = lat_raw
+    selected_lon = lon_raw
+
+    lat_dec = _coordinate_to_decimal(_sanitize_coordinate_text(selected_lat))
+    lon_dec = _coordinate_to_decimal(_sanitize_coordinate_text(selected_lon))
+
+    if lat_dec is None or not (20 <= abs(lat_dec) <= 35):
+        replacement = _first_in_range([selected_lat] + lat_candidates, 20, 35)
+        if replacement:
+            selected_lat = replacement
+
+    if lon_dec is None or not (70 <= abs(lon_dec) <= 100):
+        replacement = _first_in_range([selected_lon] + lon_candidates, 70, 100)
+        if replacement:
+            selected_lon = replacement
+
+    return selected_lat, selected_lon
 
 
 def build_incremental_signals(

@@ -48,7 +48,10 @@ class HydroPulseOrchestrator:
             llm_client: Shared LLM client for all agents
         """
         self.llm_client = llm_client or GroqLLMClient()
-        self.doed_portal_url = os.getenv("DOED_PORTAL_URL", "https://example.gov/licenses")
+        self.doed_portal_url = os.getenv(
+            "DOED_PORTAL_URL",
+            "https://doed.gov.np/pages/slc",
+        )
         self.signal_db_path = os.getenv("HYDROPULSE_SIGNAL_DB", "data/hydropulse.sqlite")
         self.doed_timeout_ms = int(os.getenv("DOED_TIMEOUT_MS", "45000"))
         self.doed_max_retries = int(os.getenv("DOED_MAX_RETRIES", "4"))
