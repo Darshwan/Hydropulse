@@ -50,13 +50,13 @@ ModuleNotFoundError: No module named 'langgraph'
 python --version
 
 # Reinstall dependencies
-pip install -r requirements.txt --force-reinstall
+uv sync --all-extras --reinstall
 
 # Or individually
-pip install groq langgraph langchain pydantic python-dotenv
+uv add groq langgraph langchain pydantic python-dotenv
 
 # Verify installation
-python -c "import groq; import langgraph; print('✅ All imports OK')"
+uv run python -c "import groq; import langgraph; print('✅ All imports OK')"
 ```
 
 ---
@@ -153,10 +153,10 @@ python orchestrator.py  # ❌ FAILS
 
 # Right
 cd hydropulse  # Project root
-python -m src.orchestrator  # ✅ WORKS
+uv run python -m src.orchestrator  # ✅ WORKS
 
 # Or
-python main.py  # ✅ WORKS
+uv run python main.py  # ✅ WORKS
 ```
 
 **Verify:**
@@ -174,7 +174,7 @@ pwd  # Should show: /path/to/hydropulse
 
 **Problem:**
 ```
-PermissionError: Model llama-3.1-70b-versatile not available
+PermissionError: Model llama-3.3-70b-versatile not available
 ```
 
 **Solution:**
@@ -229,7 +229,7 @@ LLM_TEMPERATURE = 0.3
 
 **Problem:**
 ```
-python demo.py --mode basic  # Hangs or fails
+uv run python demo.py --mode basic  # Hangs or fails
 ```
 
 **Solution:**
@@ -313,7 +313,7 @@ Previous results interfere with new runs
 rm output/*
 
 # Start fresh Python process
-python demo.py  # Each run is isolated
+uv run python demo.py  # Each run is isolated
 
 # Check file count
 ls -la output/ | wc -l
@@ -346,11 +346,11 @@ python --version  # Should be 3.10+
 pip list | grep -E "groq|langgraph"
 
 # 4. Run validation
-python test_setup.py
+uv run python test_setup.py
 # Should show: ✅ All checks passed!
 
 # 5. Run demo
-python demo.py --mode basic
+uv run python demo.py --mode basic
 # Should show: ✅ Completed
 
 # 6. Check output
@@ -492,9 +492,8 @@ git diff src/
 # Python info
 python -c "import sys; print(sys.version); print(sys.executable)"
 
-# Pip list
-pip list > requirements_current.txt
-diff requirements.txt requirements_current.txt
+# Resolved environment snapshot
+uv pip freeze > requirements_current.txt
 
 # Environment
 env | grep -E "GROQ|PYTHON|PATH"
@@ -522,20 +521,16 @@ env | grep -E "GROQ|PYTHON|PATH"
 # 1. Clean environment
 rm -rf .env output __pycache__ src/__pycache__
 
-# 2. Fresh virtualenv (optional but recommended)
-rm -rf venv
-python -m venv venv
-source venv/bin/activate
-
-# 3. Install dependencies
-pip install -r requirements.txt
+# 2. Sync uv environment
+uv sync --all-extras
+uv run playwright install chromium
 
 # 4. Configure API key
 cp .env.example .env
 # Edit .env
 
 # 5. Validate
-python test_setup.py
+uv run python test_setup.py
 ```
 
 ### After each major change:
@@ -545,10 +540,10 @@ python test_setup.py
 find . -type d -name __pycache__ -exec rm -r {} + 2>/dev/null
 
 # Reinstall deps
-pip install -r requirements.txt --force-reinstall
+uv sync --all-extras --reinstall
 
 # Validate
-python test_setup.py
+uv run python test_setup.py
 ```
 
 ---
@@ -569,7 +564,7 @@ python test_setup.py
 
 3. **Batch projects:**
    ```bash
-   python demo.py --mode batch  # Process 2+ projects
+   uv run python demo.py --mode batch  # Process 2+ projects
    ```
 
 4. **Cache results:**

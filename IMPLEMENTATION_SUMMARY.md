@@ -209,27 +209,27 @@ Moderately attractive opportunity with manageable risks...
 ### Quick Start (3 commands)
 ```bash
 # 1. Setup
-python -m venv venv && source venv/bin/activate && pip install -r requirements.txt
+uv sync --all-extras && uv run playwright install chromium
 
 # 2. Configure
 cp .env.example .env
 # Edit .env, add GROQ_API_KEY
 
 # 3. Run
-python main.py
+uv run python main.py
 ```
 
 ### Validate Setup
 ```bash
-python test_setup.py
+uv run python test_setup.py
 # Should show: ✅ All checks passed!
 ```
 
 ### Try Demos
 ```bash
-python demo.py --mode basic     # Uses Scout to find DoED projects
-python demo.py --mode custom    # Processes pre-defined project
-python demo.py --mode batch     # Processes multiple projects
+uv run python demo.py --mode basic     # Uses Scout to find DoED projects
+uv run python demo.py --mode custom    # Processes pre-defined project
+uv run python demo.py --mode batch     # Processes multiple projects
 ```
 
 ### Output
@@ -300,7 +300,7 @@ Total Documentation:     ~2,000 lines (6+ docs)
 Agents:                  4 (fully implemented)
 Tools:                   5 (doed, company, auditor, skeptic, gp)
 Entry Points:            3 (main, demo, test_setup)
-Configuration Files:     3 (.env, config.py, requirements.txt)
+Configuration Files:     4 (.env, config.py, pyproject.toml, requirements.txt)
 ```
 
 ---
@@ -362,7 +362,7 @@ Configuration Files:     3 (.env, config.py, requirements.txt)
 
 ## 📞 Getting Help
 
-1. **Setup issues?** → Run `python test_setup.py`
+1. **Setup issues?** → Run `uv run python test_setup.py`
 2. **API key problem?** → Check `.env` file
 3. **LLM timeout?** → Check Groq status page
 4. **JSON errors?** → See troubleshooting in IMPLEMENTATION.md
@@ -386,10 +386,10 @@ Configuration Files:     3 (.env, config.py, requirements.txt)
 
 ```bash
 # Test the setup
-python test_setup.py
+uv run python test_setup.py
 
 # Run the orchestrator
-python main.py
+uv run python main.py
 
 # Check output
 cat output/investment_memo_*.md

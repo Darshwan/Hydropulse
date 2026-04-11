@@ -92,20 +92,20 @@ src/company_research.py (150 lines)
 ```
 main.py (30 lines)
 └─ Standard orchestrator execution
-   Run: python main.py
+   Run: uv run python main.py
 
 demo.py (300 lines)
 ├─ demo_basic() - Uses Scout to find projects
 ├─ demo_custom() - Process your own project
 └─ demo_batch() - Handle multiple projects
-   Run: python demo.py --mode [basic|custom|batch]
+   Run: uv run python demo.py --mode [basic|custom|batch]
 
 test_setup.py (250 lines)
 ├─ Validates all dependencies
 ├─ Tests LLM connection
 ├─ Checks configuration
 └─ 7-point verification
-   Run: python test_setup.py
+   Run: uv run python test_setup.py
 ```
 
 ### Configuration
@@ -121,7 +121,10 @@ config.py (50 lines)
 
 requirements.txt
 └─ Python package dependencies
-   Run: pip install -r requirements.txt
+
+pyproject.toml
+└─ uv-native dependency and project metadata
+  Run: uv sync --all-extras
 ```
 
 ---
@@ -214,8 +217,8 @@ THIS FILE (you are here!)
 ### "I want to run the orchestrator"
 ```
 1. IMPLEMENTATION.md (5-min quick start)
-2. python test_setup.py  (validate)
-3. python main.py        (run)
+2. uv run python test_setup.py  (validate)
+3. uv run python main.py        (run)
 4. cat output/*.md      (view results)
 ```
 
@@ -472,8 +475,8 @@ Investment Memo:
 
 ## 🎯 Next Steps After Setup
 
-1. **Validate** → `python test_setup.py`
-2. **Explore** → `python demo.py --mode basic`
+1. **Validate** → `uv run python test_setup.py`
+2. **Explore** → `uv run python demo.py --mode basic`
 3. **Customize** → Edit .env for your settings
 4. **Integrate** → Connect real DoED/Tavily APIs
 5. **Deploy** → Set up Streamlit dashboard
@@ -536,7 +539,7 @@ output/
 
 **To get started:**
 ```bash
-python test_setup.py && python main.py
+uv run python test_setup.py && uv run python main.py
 ```
 
 **To learn more:**

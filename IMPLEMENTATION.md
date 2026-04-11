@@ -53,7 +53,7 @@
 #### LLM Client (`src/llm_client.py`)
 - **Client**: Groq API wrapper for Llama3 models
 - **Features**: JSON responses, error handling, caching-ready
-- **Models**: llama-3.1-70b-versatile (primary), llama-3.1-8b-instant (fallback)
+- **Models**: llama-3.3-70b-versatile (primary), llama-3.1-8b-instant (fallback)
 
 #### Company Research (`src/company_research.py`)
 - **Tool**: Searches for company history and reputation
@@ -96,12 +96,15 @@
 git clone <repo>
 cd hydropulse
 
-# Create environment
-python -m venv venv
-source venv/bin/activate  # Windows: venv\Scripts\activate
+# Install uv (if missing)
+# Windows PowerShell: powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+# macOS/Linux: curl -LsSf https://astral.sh/uv/install.sh | sh
 
-# Install
-pip install -r requirements.txt
+# Create .venv and install deps
+uv sync --all-extras
+
+# Install Playwright browser runtime
+uv run playwright install chromium
 
 # Configure
 cp .env.example .env
@@ -110,22 +113,22 @@ cp .env.example .env
 
 ### 3. Validate Setup
 ```bash
-python test_setup.py
+uv run python test_setup.py
 # Should see: ✅ All checks passed!
 ```
 
 ### 4. Run Orchestrator
 ```bash
 # Basic run (uses Scout to find DoED projects)
-python main.py
+uv run python main.py
 
 # Or with demos
-python demo.py --mode basic
-python demo.py --mode custom
-python demo.py --mode batch
+uv run python demo.py --mode basic
+uv run python demo.py --mode custom
+uv run python demo.py --mode batch
 
 # Or direct
-python -m src.orchestrator
+uv run python -m src.orchestrator
 ```
 
 ### 5. Check Output
@@ -295,7 +298,7 @@ hydropulse/
 
 ### Run Validation (Recommended)
 ```bash
-python test_setup.py
+uv run python test_setup.py
 ```
 
 Checks:
@@ -310,13 +313,13 @@ Checks:
 ### Run Demos
 ```bash
 # Basic: Uses Scout to find DoED projects
-python demo.py --mode basic
+uv run python demo.py --mode basic
 
 # Custom: Processes a pre-defined project
-python demo.py --mode custom
+uv run python demo.py --mode custom
 
 # Batch: Processes multiple projects
-python demo.py --mode batch
+uv run python demo.py --mode batch
 ```
 
 ---
@@ -379,7 +382,7 @@ cp .env.example .env
 ### Import Errors
 ```bash
 # Reinstall dependencies
-pip install -r requirements.txt --force-reinstall
+uv sync --all-extras --reinstall
 
 # Check Python version
 python --version  # Should be 3.10+
@@ -468,7 +471,7 @@ https://www.iciba.org/ - International Commission on Large Dams
 ## 📞 Support Checklist
 
 Before asking for support:
-- [ ] Ran `python test_setup.py` (all tests pass)
+- [ ] Ran `uv run python test_setup.py` (all tests pass)
 - [ ] GROQ_API_KEY is set in .env
 - [ ] Python version is 3.10+
 - [ ] All requirements installed (`pip list | grep langgraph`)
@@ -483,10 +486,10 @@ Run this to verify everything works:
 
 ```bash
 # 1. Test setup
-python test_setup.py
+uv run python test_setup.py
 
 # 2. Run basic demo
-python demo.py --mode basic
+uv run python demo.py --mode basic
 
 # 3. Check output
 ls output/

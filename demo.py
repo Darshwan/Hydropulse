@@ -1,6 +1,6 @@
-"""
-Demo script showing HydroPulse orchestrator in action.
-Run: python demo.py
+"""Demo script showing HydroPulse orchestrator in action.
+
+Recommended run command: uv run python demo.py
 """
 
 import sys
@@ -32,7 +32,7 @@ def demo_basic():
         return False
     
     # Print results
-    return print_results(final_state)
+    return print_results(final_state, orchestrator)
 
 
 def demo_custom_project():
@@ -76,7 +76,7 @@ def demo_custom_project():
         print(f"\n❌ Error: {final_state['error']}")
         return False
     
-    return print_results(final_state)
+    return print_results(final_state, orchestrator)
 
 
 def demo_multiple_projects():
@@ -128,7 +128,7 @@ def demo_multiple_projects():
     return True
 
 
-def print_results(final_state: dict) -> bool:
+def print_results(final_state: dict, orchestrator) -> bool:
     """Print workflow results."""
     project = final_state.get("project", {})
     auditor = final_state.get("auditor_findings", {})

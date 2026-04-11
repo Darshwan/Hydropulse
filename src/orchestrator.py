@@ -14,8 +14,11 @@ from typing import TypedDict, List, Optional, Any
 from datetime import datetime
 from langgraph.graph import StateGraph, END
 import json
+import os
+import re
+import unicodedata
 
-from src.doed_scraper import scrape_doed_projects
+from src.doed_scraper import IncrementalScraper, SignalStore
 from src.agents.auditor import AuditorAgent
 from src.agents.skeptic import SkepticAgent
 from src.agents.gp import GPAgent
@@ -30,6 +33,7 @@ class WorkflowState(TypedDict):
     auditor_findings: Optional[dict]
     skeptic_findings: Optional[dict]
     investment_memo: Optional[dict]
+    source_signal_id: Optional[str]
     error: Optional[str]
 
 
@@ -44,6 +48,20 @@ class HydroPulseOrchestrator:
             llm_client: Shared LLM client for all agents
         """
         self.llm_client = llm_client or GroqLLMClient()
+        self.doed_portal_url = os.getenv("DOED_PORTAL_URL", "https://example.gov/licenses")
+        self.signal_db_path = os.getenv("HYDROPULSE_SIGNAL_DB", "data/hydropulse.sqlite")
+        self.doed_timeout_ms = int(os.getenv("DOED_TIMEOUT_MS", "45000"))
+        self.doed_max_retries = int(os.getenv("DOED_MAX_RETRIES", "4"))
+        self.doed_headless = os.getenv("DOED_HEADLESS", "true").lower() != "false"
+
+        self.signal_store = SignalStore(self.signal_db_path)
+        self.incremental_scraper = IncrementalScraper(
+            portal_url=self.doed_portal_url,
+            sqlite_path=self.signal_db_path,
+            timeout_ms=self.doed_timeout_ms,
+            max_retries=self.doed_max_retries,
+            headless=self.doed_headless,
+        )
         
         # Initialize agents
         self.auditor = AuditorAgent(llm_client=self.llm_client)
@@ -85,16 +103,24 @@ class HydroPulseOrchestrator:
         print("🔍 SCOUT PHASE: Checking DoED for new hydropower licenses...")
         print("="*70)
         
-        # Fetch projects from DoED scraper
-        projects = scrape_doed_projects()
-        
-        if not projects:
-            state["error"] = "No projects found from DoED"
+        # Single source of truth:
+        # 1) run incremental sync to emit only new signals into SQLite
+        # 2) read pending signals from SQLite for downstream agent processing
+        try:
+            import asyncio
+
+            asyncio.run(self.incremental_scraper.scrape_and_emit_signals())
+            signals = self.incremental_scraper.store.get_pending_signals(limit=1)
+        except Exception as exc:
+            state["error"] = f"Scout sync failed: {str(exc)}"
             return state
-        
-        # For this demo, process the first project
-        # In production, could trigger separate workflows for each
-        project = projects[0]
+
+        if not signals:
+            state["error"] = "No pending DoED signals in SQLite store"
+            return state
+
+        signal = signals[0]
+        project = self._project_from_signal(signal)
         
         print(f"\n✅ Scout found new license:")
         print(f"   Project: {project['project_name']}")
@@ -105,8 +131,83 @@ class HydroPulseOrchestrator:
         
         state["project"] = project
         state["project_id"] = project.get("project_id")
+        state["source_signal_id"] = signal.get("signal_id")
         
         return state
+
+    def _project_from_signal(self, signal: dict) -> dict:
+        """Normalize signal payload into project schema expected by agents."""
+
+        payload = signal.get("payload", {})
+        raw = payload.get("raw", {}) if isinstance(payload, dict) else {}
+
+        promoter = raw.get("promoter") or raw.get("developer") or "Unknown"
+        country = raw.get("country") or payload.get("location") or "Unknown"
+        capacity_raw = self._pick_first(raw, ["capacity_mw", "capacity", "installed_capacity"])
+        capex_raw = self._pick_first(
+            raw,
+            ["estimated_capex_millions", "capex_millions", "capex", "estimated_capex"],
+        )
+
+        return {
+            "project_id": signal.get("project_id", ""),
+            "project_name": payload.get("project_name", "Unknown"),
+            "location": payload.get("location", "Unknown"),
+            "country": country,
+            "capacity_mw": self._to_float(capacity_raw, default=0.0),
+            "project_stage": raw.get("project_stage", "unknown"),
+            "license_type": payload.get("license_type", "unknown"),
+            "issued_date": payload.get("issued_date", "unknown"),
+            "authority": payload.get("authority", "DoED"),
+            "status": raw.get("status", "active"),
+            "promoter": promoter,
+            "estimated_capex_millions": self._to_float(capex_raw, default=0.0),
+            "source": signal.get("source", "DoED_Database"),
+            "discovered_date": signal.get("timestamp"),
+            "license_number": payload.get("license_number"),
+            "source_url": payload.get("source_url"),
+        }
+
+    def _pick_first(self, values: dict[str, Any], keys: list[str]) -> Any:
+        """Return first available non-empty value for key candidates."""
+
+        for key in keys:
+            value = values.get(key)
+            if value not in (None, ""):
+                return value
+        return None
+
+    def _to_float(self, value: Any, *, default: float = 0.0) -> float:
+        """Coerce numbers from strings like '120MW', '1,250.5', or localized digits."""
+
+        if value is None:
+            return default
+        if isinstance(value, (int, float)):
+            return float(value)
+
+        text = str(value).strip()
+        if not text:
+            return default
+
+        normalized_chars: list[str] = []
+        for ch in text:
+            if ch.isdigit():
+                try:
+                    normalized_chars.append(str(unicodedata.digit(ch)))
+                except (TypeError, ValueError):
+                    normalized_chars.append(ch)
+            else:
+                normalized_chars.append(ch)
+
+        normalized = "".join(normalized_chars).replace(",", "")
+        match = re.search(r"[-+]?\d*\.?\d+", normalized)
+        if not match:
+            return default
+
+        try:
+            return float(match.group(0))
+        except ValueError:
+            return default
     
     def _node_auditor(self, state: WorkflowState) -> WorkflowState:
         """Auditor Node: Validate promoter financials and track record."""
@@ -141,6 +242,9 @@ class HydroPulseOrchestrator:
         
         try:
             state = self.gp.run(state)
+            signal_id = state.get("source_signal_id")
+            if signal_id:
+                self.signal_store.mark_signal_processed(signal_id)
         except Exception as e:
             state["error"] = f"GP error: {str(e)}"
             print(f"❌ GP failed: {e}")
@@ -164,6 +268,7 @@ class HydroPulseOrchestrator:
             "auditor_findings": None,
             "skeptic_findings": None,
             "investment_memo": None,
+            "source_signal_id": None,
             "error": None,
         }
         

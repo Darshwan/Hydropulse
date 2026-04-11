@@ -1,6 +1,6 @@
-"""
-Main entry point for HydroPulse orchestrator.
-Run: python main.py
+"""Main entry point for HydroPulse orchestrator.
+
+Recommended run command: uv run python main.py
 """
 
 import sys

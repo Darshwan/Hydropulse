@@ -8,6 +8,12 @@ from datetime import datetime
 from typing import List, Dict, Any
 import json
 
+from src.agents.tools.doed_scraper import (
+    DoEDScraper as IncrementalScraper,
+    IncrementalLicenseStore as SignalStore,
+    run_incremental_doed_sync_sync,
+)
+
 
 def scrape_doed_projects() -> List[Dict[str, Any]]:
     """
@@ -91,6 +97,25 @@ def filter_new_licenses(projects: List[Dict[str, Any]], last_sync: str = "") -> 
         if datetime.fromisoformat(p["discovered_date"]) > last_sync_dt
     ]
     return filtered
+
+
+def run_incremental_sync(
+    portal_url: str,
+    sqlite_path: str,
+    *,
+    timeout_ms: int = 45_000,
+    max_retries: int = 4,
+    headless: bool = True,
+) -> List[Dict[str, Any]]:
+    """Synchronous convenience wrapper for incremental DoED sync."""
+
+    return run_incremental_doed_sync_sync(
+        portal_url=portal_url,
+        sqlite_path=sqlite_path,
+        timeout_ms=timeout_ms,
+        max_retries=max_retries,
+        headless=headless,
+    )
 
 
 if __name__ == "__main__":

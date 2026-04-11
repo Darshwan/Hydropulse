@@ -57,12 +57,15 @@ Investment Memos generated in **Markdown format**:
 
 ### Step 2: Setup Environment
 ```bash
-# Create Python environment
-python -m venv venv
-source venv/bin/activate  # Windows: venv\Scripts\activate
+# Install uv (if missing)
+# Windows PowerShell: powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+# macOS/Linux: curl -LsSf https://astral.sh/uv/install.sh | sh
 
-# Install dependencies
-pip install -r requirements.txt
+# Create .venv and sync dependencies
+uv sync --all-extras
+
+# Install Playwright browser runtime
+uv run playwright install chromium
 
 # Configure (copy template)
 cp .env.example .env
@@ -73,19 +76,19 @@ echo "GROQ_API_KEY=your_key_here" >> .env
 
 ### Step 3: Validate Setup
 ```bash
-python test_setup.py
+uv run python test_setup.py
 # Should show: ✅ All checks passed!
 ```
 
 ### Step 4: Run the Orchestrator
 ```bash
 # Run main orchestrator
-python main.py
+uv run python main.py
 
 # Or try demos
-python demo.py --mode basic      # Basic usage
-python demo.py --mode custom     # Custom project
-python demo.py --mode batch      # Multiple projects
+uv run python demo.py --mode basic      # Basic usage
+uv run python demo.py --mode custom     # Custom project
+uv run python demo.py --mode batch      # Multiple projects
 ```
 
 ### Step 5: View Results
@@ -355,18 +358,17 @@ hydropulse/
 
 ```bash
 # 1. Setup
-python -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
+uv sync --all-extras
+uv run playwright install chromium
 cp .env.example .env
 # Edit .env, add GROQ_API_KEY
 
 # 2. Validate
-python test_setup.py
+uv run python test_setup.py
 # Should show: ✅ All checks passed!
 
 # 3. Run demo
-python demo.py --mode basic
+uv run python demo.py --mode basic
 # Should complete successfully
 
 # 4. Check output
@@ -404,8 +406,8 @@ cat output/workflow_state_*.json | python -m json.tool | head -30
 ## 🎓 What You Can Do Now
 
 ### Immediately
-1. ✅ Validate setup (`python test_setup.py`)
-2. ✅ Run orchestrator (`python main.py`)
+1. ✅ Validate setup (`uv run python test_setup.py`)
+2. ✅ Run orchestrator (`uv run python main.py`)
 3. ✅ View Investment Memos (output/*.md)
 4. ✅ Understand architecture (ARCHITECTURE_DIAGRAMS.md)
 5. ✅ Debug issues (TROUBLESHOOTING.md)
@@ -454,14 +456,15 @@ cat output/workflow_state_*.json | python -m json.tool | head -30
 
 Before you start:
 - [ ] Python 3.10+ installed (`python --version`)
+- [ ] uv installed (`uv --version`)
 - [ ] Groq API key obtained (https://console.groq.com)
 - [ ] .env file created with API key
-- [ ] Dependencies installed (`pip install -r requirements.txt`)
-- [ ] Setup validated (`python test_setup.py`)
+- [ ] Dependencies installed (`uv sync --all-extras`)
+- [ ] Setup validated (`uv run python test_setup.py`)
 
 You're ready when:
 - [ ] test_setup.py shows all ✅ checks
-- [ ] Can run `python main.py` successfully
+- [ ] Can run `uv run python main.py` successfully
 - [ ] Investment memos are generated
 - [ ] Output files appear in output/ directory
 
@@ -488,10 +491,10 @@ You'll know it's working when you see:
 
 ```bash
 # Run this now:
-python test_setup.py
+uv run python test_setup.py
 
 # If all ✅, then run:
-python main.py
+uv run python main.py
 
 # View results:
 cat output/investment_memo_*.md
@@ -552,4 +555,4 @@ This is the **MVP (Minimum Viable Product)** you need to evaluate real projects 
 
 🎉 **Welcome to HydroPulse!** 🎉
 
-Start with: `python test_setup.py`
+Start with: `uv run python test_setup.py`

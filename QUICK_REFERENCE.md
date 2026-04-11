@@ -4,25 +4,25 @@
 
 ```bash
 # Clone → Setup → Run
-git clone <repo> && cd hydropulse && python -m venv venv && source venv/bin/activate && pip install -r requirements.txt && cp .env.example .env && echo "GROQ_API_KEY=your_key_here" >> .env && python test_setup.py && python main.py
+git clone <repo> && cd hydropulse && uv sync --all-extras && uv run playwright install chromium && cp .env.example .env && echo "GROQ_API_KEY=your_key_here" >> .env && uv run python test_setup.py && uv run python main.py
 ```
 
 ## 📋 Essential Commands
 
 ```bash
 # Validate setup
-python test_setup.py
+uv run python test_setup.py
 
 # Run orchestrator
-python main.py
+uv run python main.py
 
 # Run demos
-python demo.py --mode basic      # Basic demo
-python demo.py --mode custom     # Custom project
-python demo.py --mode batch      # Multiple projects
+uv run python demo.py --mode basic      # Basic demo
+uv run python demo.py --mode custom     # Custom project
+uv run python demo.py --mode batch      # Multiple projects
 
 # Direct orchestrator
-python -m src.orchestrator
+uv run python -m src.orchestrator
 
 # Test individual agent
 python -m src.agents.auditor
@@ -194,7 +194,7 @@ print(repr(response))  # See raw response
 from config import Config
 
 # LLM Settings
-Config.LLM_MODEL              # "llama-3.1-70b-versatile" (default)
+Config.LLM_MODEL              # "llama-3.3-70b-versatile" (default)
 Config.LLM_TEMPERATURE        # 0.7 (default)
 Config.LLM_MAX_TOKENS         # 2000 (default)
 
@@ -214,7 +214,7 @@ Config.SERPER_API_KEY         # Alternative search
 | Issue | Fix |
 |-------|-----|
 | `GROQ_API_KEY not set` | Add to .env: `GROQ_API_KEY=...` |
-| `ModuleNotFoundError` | Run: `pip install -r requirements.txt` |
+| `ModuleNotFoundError` | Run: `uv sync --all-extras` |
 | `Connection timeout` | Check Groq status: https://status.groq.com |
 | `JSON parsing error` | Reduce `max_tokens` or check LLM response format |
 | `Slow responses` | Use `llama-3.1-8b-instant` model |

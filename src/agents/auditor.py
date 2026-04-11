@@ -4,6 +4,7 @@ Validates promoter company history, financials, and construction track record.
 """
 
 import json
+import os
 from typing import Dict, Any, Optional
 from src.agents.base_agent import BaseAgent
 from src.company_research import CompanyResearchTool
@@ -15,6 +16,7 @@ class AuditorAgent(BaseAgent):
     
     def __init__(self, llm_client: Optional[GroqLLMClient] = None):
         """Initialize Auditor Agent."""
+        llm_client = llm_client or GroqLLMClient(model=os.getenv("LLM_MODEL", "llama-3.3-70b-versatile"))
         super().__init__(name="auditor", llm_client=llm_client)
         self.research_tool = CompanyResearchTool()
     

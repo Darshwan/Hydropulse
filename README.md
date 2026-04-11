@@ -35,6 +35,7 @@ GP Agent (Investment Memo synthesis)
 
 ### 1. Prerequisites
 - Python 3.10+
+- uv (https://docs.astral.sh/uv/)
 - Groq API key (free from https://console.groq.com)
 - (Optional) Tavily AI or Serper API key for company research
 
@@ -45,12 +46,15 @@ GP Agent (Investment Memo synthesis)
 git clone <repo>
 cd hydropulse
 
-# Create virtual environment
-python -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
+# Install uv (if missing)
+# Windows PowerShell: powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+# macOS/Linux: curl -LsSf https://astral.sh/uv/install.sh | sh
 
-# Install dependencies
-pip install -r requirements.txt
+# Sync dependencies and create .venv
+uv sync --all-extras
+
+# Install Playwright browser runtime
+uv run playwright install chromium
 
 # Create .env file
 cp .env.example .env
@@ -63,10 +67,10 @@ cp .env.example .env
 
 ```bash
 # Run main orchestrator
-python main.py
+uv run python main.py
 
 # Or directly
-python -m src.orchestrator
+uv run python -m src.orchestrator
 ```
 
 ### 4. Output
@@ -242,13 +246,13 @@ client = GroqLLMClient(model="llama-3.1-8b-instant")
 
 ```bash
 # Run all tests
-pytest tests/
+uv run pytest tests/
 
 # Run specific test
-pytest tests/test_agents.py::test_auditor
+uv run pytest tests/test_agents.py::test_auditor
 
 # With coverage
-pytest --cov=src/ tests/
+uv run pytest --cov=src/ tests/
 ```
 
 ## 📚 Environment Variables
@@ -258,7 +262,7 @@ pytest --cov=src/ tests/
 | `GROQ_API_KEY` | Groq API key (required) | `gsk_xxx...` |
 | `TAVILY_API_KEY` | Tavily search API key | Optional |
 | `SERPER_API_KEY` | Serper search API key | Optional |
-| `LLM_MODEL` | Llama model to use | `llama-3.1-70b-versatile` |
+| `LLM_MODEL` | Llama model to use | `llama-3.3-70b-versatile` |
 | `LLM_TEMPERATURE` | LLM sampling temperature | `0.7` |
 | `OUTPUT_DIR` | Output directory | `./output` |
 

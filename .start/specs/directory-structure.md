@@ -218,8 +218,7 @@ hydropulse/
 │   ├── pydantic
 │   ├── python-dotenv
 │   ├── requests
-│   ├── pytest
-│   └── ...others
+│   ├── uv run pytest │   └── ...others
 │
 ├── Dockerfile                                 # Docker container config
 │   └── Multi-stage build for prod optimization
@@ -320,9 +319,9 @@ docker-compose up  # or run components separately
 
 ### 5. Testing
 ```bash
-pytest tests/unit/
-pytest tests/integration/
-pytest --cov=src/
+uv run pytest tests/unit/
+uv run pytest tests/integration/
+uv run pytest --cov=src/
 ```
 
 ### 6. Running Agents

@@ -6,6 +6,7 @@ Uses Tavily or Serper for web search of company history, financials, reputation.
 import os
 import json
 from typing import Dict, List, Any, Optional
+from urllib import error, request
 
 
 class CompanyResearchTool:
@@ -19,15 +20,13 @@ class CompanyResearchTool:
             search_backend: "tavily" or "serper" for search API
         """
         self.search_backend = search_backend
+        self.tavily_api_key = os.getenv("TAVILY_API_KEY")
+        self.serper_api_key = os.getenv("SERPER_API_KEY")
         
-        if search_backend == "tavily":
-            self.tavily_api_key = os.getenv("TAVILY_API_KEY")
-            if not self.tavily_api_key:
-                print("⚠️  TAVILY_API_KEY not set, using mock data for demo")
-        elif search_backend == "serper":
-            self.serper_api_key = os.getenv("SERPER_API_KEY")
-            if not self.serper_api_key:
-                print("⚠️  SERPER_API_KEY not set, using mock data for demo")
+        if search_backend == "tavily" and not self.tavily_api_key:
+            print("⚠️  TAVILY_API_KEY not set, using mock data for demo")
+        elif search_backend == "serper" and not self.serper_api_key:
+            print("⚠️  SERPER_API_KEY not set, using mock data for demo")
     
     def search_company(self, company_name: str, country: str = "") -> Dict[str, Any]:
         """
@@ -40,10 +39,115 @@ class CompanyResearchTool:
         Returns:
             Dict with company history, financials, reputation
         """
-        # For demo/MVP, return mock data
-        # In production, integrate with Tavily or Serper API
-        
-        return self._get_mock_company_data(company_name, country)
+        try:
+            live_result = self._search_live(company_name, country)
+            if live_result:
+                base = self._get_mock_company_data(company_name, country)
+                base["summary"] = live_result.get("summary") or base["summary"]
+                base["recent_articles"] = [
+                    item.get("title")
+                    for item in live_result.get("results", [])
+                    if item.get("title")
+                ] or base["recent_articles"]
+                base["live_search_results"] = live_result.get("results", [])
+                base["search_backend"] = live_result.get("backend")
+                base["MOCK_DATA_USED"] = False
+                return base
+        except Exception as exc:
+            # Never block agent execution on external search failures.
+            print(f"⚠️  Live search failed: {exc}. Falling back to mock data")
+
+        fallback = self._get_mock_company_data(company_name, country)
+        fallback["warning"] = "MOCK_DATA_USED"
+        fallback["MOCK_DATA_USED"] = True
+        fallback["search_backend"] = self.search_backend
+        return fallback
+
+    def _search_live(self, company_name: str, country: str = "") -> Optional[Dict[str, Any]]:
+        """Run live company search with Tavily-first fallback to Serper."""
+
+        if self.search_backend == "tavily":
+            return self._search_tavily(company_name, country)
+        if self.search_backend == "serper":
+            return self._search_serper(company_name, country)
+        return None
+
+    def _search_tavily(self, company_name: str, country: str = "") -> Optional[Dict[str, Any]]:
+        if not self.tavily_api_key:
+            return None
+
+        query = f"{company_name} hydropower financial performance regulatory issues {country}".strip()
+        payload = {
+            "api_key": self.tavily_api_key,
+            "query": query,
+            "search_depth": "advanced",
+            "max_results": 5,
+        }
+        response = self._post_json("https://api.tavily.com/search", payload)
+        results = response.get("results", [])
+        normalized = [
+            {
+                "title": item.get("title", ""),
+                "url": item.get("url", ""),
+                "content": item.get("content", ""),
+                "score": item.get("score"),
+            }
+            for item in results
+        ]
+        summary = self._build_summary(company_name, normalized)
+        return {"backend": "tavily", "summary": summary, "results": normalized}
+
+    def _search_serper(self, company_name: str, country: str = "") -> Optional[Dict[str, Any]]:
+        if not self.serper_api_key:
+            return None
+
+        query = f"{company_name} hydropower financial performance regulatory issues {country}".strip()
+        payload = {"q": query, "num": 5}
+        headers = {
+            "X-API-KEY": self.serper_api_key,
+            "Content-Type": "application/json",
+        }
+        response = self._post_json("https://google.serper.dev/search", payload, headers=headers)
+        results = response.get("organic", [])
+        normalized = [
+            {
+                "title": item.get("title", ""),
+                "url": item.get("link", ""),
+                "content": item.get("snippet", ""),
+            }
+            for item in results
+        ]
+        summary = self._build_summary(company_name, normalized)
+        return {"backend": "serper", "summary": summary, "results": normalized}
+
+    def _post_json(
+        self,
+        url: str,
+        payload: Dict[str, Any],
+        headers: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        raw_payload = json.dumps(payload).encode("utf-8")
+        req_headers = {"Content-Type": "application/json"}
+        if headers:
+            req_headers.update(headers)
+
+        req = request.Request(url=url, data=raw_payload, headers=req_headers, method="POST")
+        try:
+            with request.urlopen(req, timeout=15) as resp:
+                body = resp.read().decode("utf-8")
+                return json.loads(body)
+        except error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="ignore")
+            raise RuntimeError(f"HTTP {exc.code} from search backend: {detail}") from exc
+        except error.URLError as exc:
+            raise RuntimeError(f"Network error from search backend: {exc.reason}") from exc
+
+    def _build_summary(self, company_name: str, results: List[Dict[str, Any]]) -> str:
+        snippets = [item.get("content", "") for item in results if item.get("content")]
+        if not snippets:
+            return f"Limited live search evidence found for {company_name}."
+        highlights = " ".join(snippets[:2])
+        return f"Live research summary for {company_name}: {highlights[:500]}"
     
     def get_financial_history(self, company_name: str) -> Dict[str, Any]:
         """

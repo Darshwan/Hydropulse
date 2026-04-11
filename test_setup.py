@@ -1,6 +1,6 @@
-"""
-Validation script to verify HydroPulse setup.
-Run: python test_setup.py
+"""Validation script to verify HydroPulse setup.
+
+Recommended run command: uv run python test_setup.py
 """
 
 import sys
@@ -255,7 +255,7 @@ def main():
     
     if passed == total:
         print("\n✅ All checks passed! You're ready to run HydroPulse")
-        print("   Run: python main.py")
+        print("   Run: uv run python main.py")
         return 0
     else:
         print("\n❌ Some checks failed. See details above.")

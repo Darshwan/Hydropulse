@@ -14,8 +14,7 @@
   - [ ] pydantic
   - [ ] python-dotenv
   - [ ] requests
-  - [ ] pytest
-- [ ] Create .env.example and .env files
+  - [ ] uv run pytest - [ ] Create .env.example and .env files
 - [ ] Create directory structure (see directory-structure.md)
 
 ### Database Setup
@@ -246,7 +245,7 @@
 
 ### Coverage
 - [ ] Achieve > 80% code coverage
-- [ ] Run coverage report: `pytest --cov=src/`
+- [ ] Run coverage report: `uv run pytest --cov=src/`
 
 ---
 

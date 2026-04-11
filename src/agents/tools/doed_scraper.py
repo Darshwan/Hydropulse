@@ -23,7 +23,18 @@ from typing import Any
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
-from playwright_stealth import stealth_async
+
+try:
+    from playwright_stealth import stealth_async as _legacy_stealth_async
+
+    async def _apply_stealth_async(page: Any) -> None:
+        await _legacy_stealth_async(page)
+
+except ImportError:
+    from playwright_stealth import Stealth
+
+    async def _apply_stealth_async(page: Any) -> None:
+        await Stealth().apply_stealth_async(page)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -118,6 +129,14 @@ class IncrementalLicenseStore:
                 )
                 """
             )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS processed_signals (
+                    signal_id TEXT PRIMARY KEY,
+                    processed_at TEXT NOT NULL
+                )
+                """
+            )
             connection.commit()
 
     def upsert_license(self, record: LicenseRecord, seen_at: datetime) -> datetime:
@@ -205,6 +224,47 @@ class IncrementalLicenseStore:
             )
             connection.commit()
 
+    def get_pending_signals(self, *, limit: int | None = None) -> list[dict[str, Any]]:
+        """Return emitted signals that have not yet been processed by downstream agents."""
+
+        query = """
+            SELECT e.signal_json
+            FROM emitted_signals e
+            LEFT JOIN processed_signals p ON p.signal_id = e.signal_id
+            WHERE p.signal_id IS NULL
+            ORDER BY e.emitted_at ASC
+        """
+        params: tuple[Any, ...] = ()
+        if limit is not None:
+            query += " LIMIT ?"
+            params = (limit,)
+
+        with sqlite3.connect(self.db_path) as connection:
+            rows = connection.execute(query, params).fetchall()
+
+        signals: list[dict[str, Any]] = []
+        for row in rows:
+            signal_json = row[0]
+            try:
+                signals.append(json.loads(signal_json))
+            except json.JSONDecodeError:
+                LOGGER.warning("Skipping malformed signal JSON in store")
+        return signals
+
+    def mark_signal_processed(self, signal_id: str, processed_at: datetime | None = None) -> None:
+        """Mark a signal as consumed by the orchestrator/agent swarm."""
+
+        effective_processed_at = processed_at or _utc_now()
+        with sqlite3.connect(self.db_path) as connection:
+            connection.execute(
+                """
+                INSERT OR REPLACE INTO processed_signals (signal_id, processed_at)
+                VALUES (?, ?)
+                """,
+                (signal_id, _isoformat(effective_processed_at)),
+            )
+            connection.commit()
+
 
 class DoEDScraper:
     """Playwright-powered DoED scraper with stealth and resilient retries."""
@@ -278,7 +338,7 @@ class DoEDScraper:
                     locale="en-US",
                 )
                 page = await context.new_page()
-                await stealth_async(page)
+                await _apply_stealth_async(page)
 
                 await page.goto(self.portal_url, wait_until="domcontentloaded", timeout=self.timeout_ms)
                 await page.wait_for_timeout(1200)
@@ -537,6 +597,11 @@ def run_incremental_doed_sync_sync(
             headless=headless,
         )
     )
+
+
+# Compatibility aliases for orchestrator wiring.
+SignalStore = IncrementalLicenseStore
+IncrementalScraper = DoEDScraper
 
 
 if __name__ == "__main__":

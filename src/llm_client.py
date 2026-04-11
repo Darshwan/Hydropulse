@@ -12,13 +12,13 @@ from groq import Groq
 class GroqLLMClient:
     """Wrapper for Groq API with Llama3 model."""
     
-    def __init__(self, api_key: Optional[str] = None, model: str = "llama-3.1-70b-versatile"):
+    def __init__(self, api_key: Optional[str] = None, model: str = "llama-3.3-70b-versatile"):
         """
         Initialize Groq client.
         
         Args:
             api_key: Groq API key (defaults to GROQ_API_KEY env var)
-            model: Model to use (default: llama-3.1-70b-versatile)
+            model: Model to use (default: llama-3.3-70b-versatile)
         """
         self.api_key = api_key or os.getenv("GROQ_API_KEY")
         if not self.api_key:
