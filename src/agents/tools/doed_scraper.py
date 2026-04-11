@@ -1,0 +1,569 @@
+"""DoED license scraper with incremental sync and signal generation.
+
+This module provides a production-oriented scraper built on Playwright with
+stealth mode enabled, resilient retry handling for flaky SSL/government
+endpoints, and SQLite-backed incremental synchronization.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import random
+import sqlite3
+import uuid
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+from playwright.async_api import async_playwright
+from playwright_stealth import stealth_async
+
+LOGGER = logging.getLogger(__name__)
+
+DEFAULT_USER_AGENTS = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 13_6_6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
+]
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _isoformat(dt: datetime) -> str:
+    return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _normalize_text(value: Any) -> str:
+    return " ".join(str(value or "").strip().split())
+
+
+@dataclass(frozen=True)
+class LicenseRecord:
+    """Normalized representation of a license row scraped from DoED."""
+
+    project_name: str
+    location: str
+    license_type: str
+    issued_date: str
+    authority: str
+    license_number: str
+    source_url: str
+    metadata: dict[str, Any]
+
+    @property
+    def project_id(self) -> str:
+        payload = f"{self.project_name}|{self.location}|{self.license_number}"
+        digest = hashlib.sha1(payload.encode("utf-8")).hexdigest()[:10].upper()
+        return f"PRJ-{_utc_now().year}-{digest}"
+
+    @property
+    def license_key(self) -> str:
+        key_payload = "|".join(
+            [
+                self.project_name.lower(),
+                self.location.lower(),
+                self.license_type.lower(),
+                self.issued_date.lower(),
+                self.authority.lower(),
+                self.license_number.lower(),
+            ]
+        )
+        return hashlib.sha256(key_payload.encode("utf-8")).hexdigest()
+
+
+class IncrementalLicenseStore:
+    """SQLite storage for incremental detection and deduplicated signaling."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with sqlite3.connect(self.db_path) as connection:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS licenses (
+                    license_key TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    project_name TEXT NOT NULL,
+                    location TEXT NOT NULL,
+                    license_type TEXT NOT NULL,
+                    issued_date TEXT,
+                    authority TEXT,
+                    license_number TEXT,
+                    source_url TEXT,
+                    metadata_json TEXT,
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS emitted_signals (
+                    license_key TEXT PRIMARY KEY,
+                    signal_id TEXT NOT NULL,
+                    emitted_at TEXT NOT NULL,
+                    signal_json TEXT NOT NULL
+                )
+                """
+            )
+            connection.commit()
+
+    def upsert_license(self, record: LicenseRecord, seen_at: datetime) -> datetime:
+        seen_at_iso = _isoformat(seen_at)
+        with sqlite3.connect(self.db_path) as connection:
+            row = connection.execute(
+                "SELECT first_seen_at FROM licenses WHERE license_key = ?",
+                (record.license_key,),
+            ).fetchone()
+
+            if row:
+                first_seen = datetime.fromisoformat(str(row[0]).replace("Z", "+00:00"))
+                connection.execute(
+                    """
+                    UPDATE licenses
+                    SET project_id = ?, project_name = ?, location = ?, license_type = ?,
+                        issued_date = ?, authority = ?, license_number = ?, source_url = ?,
+                        metadata_json = ?, last_seen_at = ?
+                    WHERE license_key = ?
+                    """,
+                    (
+                        record.project_id,
+                        record.project_name,
+                        record.location,
+                        record.license_type,
+                        record.issued_date,
+                        record.authority,
+                        record.license_number,
+                        record.source_url,
+                        json.dumps(record.metadata, separators=(",", ":")),
+                        seen_at_iso,
+                        record.license_key,
+                    ),
+                )
+                connection.commit()
+                return first_seen
+
+            connection.execute(
+                """
+                INSERT INTO licenses (
+                    license_key, project_id, project_name, location, license_type,
+                    issued_date, authority, license_number, source_url, metadata_json,
+                    first_seen_at, last_seen_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.license_key,
+                    record.project_id,
+                    record.project_name,
+                    record.location,
+                    record.license_type,
+                    record.issued_date,
+                    record.authority,
+                    record.license_number,
+                    record.source_url,
+                    json.dumps(record.metadata, separators=(",", ":")),
+                    seen_at_iso,
+                    seen_at_iso,
+                ),
+            )
+            connection.commit()
+            return seen_at
+
+    def has_emitted_signal(self, license_key: str) -> bool:
+        with sqlite3.connect(self.db_path) as connection:
+            row = connection.execute(
+                "SELECT 1 FROM emitted_signals WHERE license_key = ?",
+                (license_key,),
+            ).fetchone()
+            return row is not None
+
+    def mark_signal_emitted(self, license_key: str, signal: dict[str, Any], emitted_at: datetime) -> None:
+        with sqlite3.connect(self.db_path) as connection:
+            connection.execute(
+                """
+                INSERT OR REPLACE INTO emitted_signals (license_key, signal_id, emitted_at, signal_json)
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    license_key,
+                    signal["signal_id"],
+                    _isoformat(emitted_at),
+                    json.dumps(signal, separators=(",", ":")),
+                ),
+            )
+            connection.commit()
+
+
+class DoEDScraper:
+    """Playwright-powered DoED scraper with stealth and resilient retries."""
+
+    def __init__(
+        self,
+        portal_url: str,
+        sqlite_path: str | Path,
+        *,
+        timeout_ms: int = 45_000,
+        max_retries: int = 4,
+        headless: bool = True,
+    ) -> None:
+        self.portal_url = portal_url
+        self.timeout_ms = timeout_ms
+        self.max_retries = max_retries
+        self.headless = headless
+        self.store = IncrementalLicenseStore(sqlite_path)
+
+    async def scrape_and_emit_signals(self) -> list[dict[str, Any]]:
+        """Scrape DoED portal and emit only incremental license signals.
+
+        A license is considered incremental when it did not exist in local SQLite
+        24 hours ago.
+        """
+
+        raw_rows = await self._scrape_rows_with_retries()
+        records = self._normalize_rows(raw_rows)
+        signals = build_incremental_signals(records, self.store)
+        return signals
+
+    async def _scrape_rows_with_retries(self) -> list[dict[str, Any]]:
+        last_error: Exception | None = None
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                return await self._scrape_rows_once()
+            except (PlaywrightTimeoutError, PlaywrightError) as exc:
+                last_error = exc
+                if not _is_transient_ssl_error(exc) and attempt == self.max_retries:
+                    raise
+
+                sleep_seconds = min(2**attempt + random.random(), 15)
+                LOGGER.warning(
+                    "DoED scrape attempt %s/%s failed (%s). Retrying in %.2fs",
+                    attempt,
+                    self.max_retries,
+                    exc,
+                    sleep_seconds,
+                )
+                await asyncio.sleep(sleep_seconds)
+
+        if last_error:
+            raise RuntimeError("DoED scraping failed after retries") from last_error
+        return []
+
+    async def _scrape_rows_once(self) -> list[dict[str, Any]]:
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(
+                headless=self.headless,
+                args=[
+                    "--disable-blink-features=AutomationControlled",
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                ],
+            )
+            try:
+                context = await browser.new_context(
+                    ignore_https_errors=True,
+                    user_agent=random.choice(DEFAULT_USER_AGENTS),
+                    viewport={"width": 1366, "height": 768},
+                    locale="en-US",
+                )
+                page = await context.new_page()
+                await stealth_async(page)
+
+                await page.goto(self.portal_url, wait_until="domcontentloaded", timeout=self.timeout_ms)
+                await page.wait_for_timeout(1200)
+
+                rows = await self._extract_table_rows(page)
+                if rows:
+                    return rows
+
+                LOGGER.info("No table rows found on DoED page; trying card/list fallback extraction")
+                return await self._extract_fallback_rows(page)
+            finally:
+                await browser.close()
+
+    async def _extract_table_rows(self, page: Any) -> list[dict[str, Any]]:
+        return await page.evaluate(
+            """
+            () => {
+              const out = [];
+              const table = document.querySelector('table');
+              if (!table) return out;
+
+              const headers = Array.from(table.querySelectorAll('thead th')).map((th, index) => {
+                const text = (th.textContent || '').trim();
+                return text || `column_${index}`;
+              });
+
+              const bodyRows = table.querySelectorAll('tbody tr');
+              bodyRows.forEach((tr) => {
+                const cells = Array.from(tr.querySelectorAll('td')).map(td => (td.textContent || '').trim());
+                if (!cells.length || cells.every(c => !c)) return;
+
+                const row = {};
+                cells.forEach((cell, idx) => {
+                  row[headers[idx] || `column_${idx}`] = cell;
+                });
+                out.push(row);
+              });
+
+              return out;
+            }
+            """
+        )
+
+    async def _extract_fallback_rows(self, page: Any) -> list[dict[str, Any]]:
+        return await page.evaluate(
+            """
+            () => {
+              const candidates = [];
+              const nodes = document.querySelectorAll('[class*="license"], [id*="license"], article, li');
+              nodes.forEach((node) => {
+                const text = (node.textContent || '').trim();
+                if (!text || text.length < 20) return;
+                if (!/license|permit|approval/i.test(text)) return;
+
+                candidates.push({
+                  title: (node.querySelector('h1,h2,h3,h4,strong')?.textContent || '').trim(),
+                  description: text,
+                });
+              });
+              return candidates;
+            }
+            """
+        )
+
+    def _normalize_rows(self, raw_rows: list[dict[str, Any]]) -> list[LicenseRecord]:
+        normalized: list[LicenseRecord] = []
+        for row in raw_rows:
+            parsed = _parse_row_to_license_record(row, self.portal_url)
+            if parsed:
+                normalized.append(parsed)
+        return normalized
+
+
+def _is_transient_ssl_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    ssl_tokens = [
+        "ssl",
+        "tls",
+        "certificate",
+        "cert_",
+        "err_cert",
+        "err_ssl",
+        "net::err",
+    ]
+    return any(token in text for token in ssl_tokens)
+
+
+def _parse_row_to_license_record(row: dict[str, Any], source_url: str) -> LicenseRecord | None:
+    normalized_row = {_normalize_text(k).lower(): _normalize_text(v) for k, v in row.items()}
+
+    project_name = _pick_value(normalized_row, ["project", "project name", "title", "name"])
+    location = _pick_value(normalized_row, ["location", "district", "country", "site"])
+    license_type = _pick_value(normalized_row, ["license type", "permit type", "type"])
+    issued_date = _pick_value(normalized_row, ["issued date", "issue date", "date", "approval date"])
+    authority = _pick_value(normalized_row, ["authority", "issued by", "department", "agency"])
+    license_number = _pick_value(normalized_row, ["license no", "license number", "permit no", "permit number", "id"]) or "UNKNOWN"
+
+    if not project_name:
+        project_name = _pick_value(normalized_row, ["description", "details", "summary"])
+    if not license_type:
+        license_type = "unspecified_license"
+    if not location:
+        location = "unknown"
+    if not authority:
+        authority = "DoED"
+    if not issued_date:
+        issued_date = "unknown"
+
+    if not project_name:
+        return None
+
+    return LicenseRecord(
+        project_name=project_name,
+        location=location,
+        license_type=license_type,
+        issued_date=issued_date,
+        authority=authority,
+        license_number=license_number,
+        source_url=source_url,
+        metadata=row,
+    )
+
+
+def _pick_value(row: dict[str, str], key_candidates: list[str]) -> str:
+    for candidate in key_candidates:
+        if candidate in row and row[candidate]:
+            return row[candidate]
+    return ""
+
+
+def build_incremental_signals(
+    records: list[LicenseRecord],
+    store: IncrementalLicenseStore,
+    *,
+    now: datetime | None = None,
+    lookback_hours: int = 24,
+) -> list[dict[str, Any]]:
+    """Return only signals for licenses absent in DB 24h ago.
+
+    The incremental condition is:
+    first_seen_at >= now - 24h AND signal has never been emitted.
+    """
+
+    effective_now = now or _utc_now()
+    cutoff = effective_now - timedelta(hours=lookback_hours)
+    output_signals: list[dict[str, Any]] = []
+
+    for record in records:
+        first_seen = store.upsert_license(record, effective_now)
+        already_emitted = store.has_emitted_signal(record.license_key)
+
+        if first_seen >= cutoff and not already_emitted:
+            signal = _build_license_discovered_signal(record, effective_now)
+            output_signals.append(signal)
+            store.mark_signal_emitted(record.license_key, signal, effective_now)
+
+    return output_signals
+
+
+def _build_license_discovered_signal(record: LicenseRecord, now: datetime) -> dict[str, Any]:
+    payload = {
+        "project_name": record.project_name,
+        "location": record.location,
+        "license_type": record.license_type,
+        "issued_date": record.issued_date,
+        "authority": record.authority,
+        "license_number": record.license_number,
+        "source_url": record.source_url,
+        "raw": record.metadata,
+    }
+    confidence = _compute_confidence(record)
+
+    return {
+        "signal_id": f"SIG-{now.year}-{uuid.uuid4().hex[:8].upper()}",
+        "signal_type": "license_discovered",
+        "project_id": record.project_id,
+        "agent_id": "scout",
+        "timestamp": _isoformat(now),
+        "confidence": confidence,
+        "severity": _compute_severity(record),
+        "source": "DoED_Database",
+        "payload": payload,
+        "tags": _build_tags(record),
+        "requires_human_review": False,
+        "linked_signals": [],
+    }
+
+
+def _compute_confidence(record: LicenseRecord) -> float:
+    fields = [
+        bool(record.project_name),
+        bool(record.location and record.location != "unknown"),
+        bool(record.license_type and record.license_type != "unspecified_license"),
+        bool(record.issued_date and record.issued_date != "unknown"),
+        bool(record.authority and record.authority != "DoED"),
+        bool(record.license_number and record.license_number != "UNKNOWN"),
+    ]
+    score = 0.6 + (sum(fields) / len(fields)) * 0.4
+    return round(min(score, 0.99), 2)
+
+
+def _compute_severity(record: LicenseRecord) -> str:
+    text = f"{record.license_type} {record.project_name}".lower()
+    if "suspended" in text or "revoked" in text:
+        return "high"
+    if "construction" in text or "generation" in text:
+        return "medium"
+    return "low"
+
+
+def _build_tags(record: LicenseRecord) -> list[str]:
+    location_tag = record.location.replace(" ", "_") if record.location else "unknown_location"
+    return [
+        "new_license",
+        record.license_type.replace(" ", "_").lower(),
+        location_tag,
+    ]
+
+
+async def run_incremental_doed_sync(
+    portal_url: str,
+    sqlite_path: str | Path,
+    *,
+    timeout_ms: int = 45_000,
+    max_retries: int = 4,
+    headless: bool = True,
+) -> list[dict[str, Any]]:
+    """Convenience function to execute one DoED incremental sync cycle."""
+
+    scraper = DoEDScraper(
+        portal_url=portal_url,
+        sqlite_path=sqlite_path,
+        timeout_ms=timeout_ms,
+        max_retries=max_retries,
+        headless=headless,
+    )
+    return await scraper.scrape_and_emit_signals()
+
+
+def run_incremental_doed_sync_sync(
+    portal_url: str,
+    sqlite_path: str | Path,
+    *,
+    timeout_ms: int = 45_000,
+    max_retries: int = 4,
+    headless: bool = True,
+) -> list[dict[str, Any]]:
+    """Synchronous wrapper for CLI/schedulers that are not async-native."""
+
+    return asyncio.run(
+        run_incremental_doed_sync(
+            portal_url=portal_url,
+            sqlite_path=sqlite_path,
+            timeout_ms=timeout_ms,
+            max_retries=max_retries,
+            headless=headless,
+        )
+    )
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Run DoED incremental license sync")
+    parser.add_argument("--portal-url", required=True, help="DoED license portal URL")
+    parser.add_argument("--db-path", default="data/hydropulse.sqlite", help="SQLite DB path")
+    parser.add_argument("--headful", action="store_true", help="Run Chromium in headed mode")
+    parser.add_argument("--timeout-ms", type=int, default=45_000)
+    parser.add_argument("--max-retries", type=int, default=4)
+    parser.add_argument("--log-level", default="INFO")
+    args = parser.parse_args()
+
+    logging.basicConfig(
+        level=getattr(logging, args.log_level.upper(), logging.INFO),
+        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    )
+
+    with closing(sqlite3.connect(args.db_path)):
+        pass
+
+    result_signals = run_incremental_doed_sync_sync(
+        portal_url=args.portal_url,
+        sqlite_path=args.db_path,
+        timeout_ms=args.timeout_ms,
+        max_retries=args.max_retries,
+        headless=not args.headful,
+    )
+    print(json.dumps(result_signals, indent=2))
