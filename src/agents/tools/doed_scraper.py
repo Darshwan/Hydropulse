@@ -19,8 +19,15 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 from typing import Any
+
+from src.analytics.promoter_profile import (
+    PromoterProfile,
+    ensure_promoter_profile_schema,
+    get_promoter_profile,
+    refresh_promoter_metrics,
+)
 
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
@@ -63,6 +70,70 @@ def _normalize_text(value: Any) -> str:
     return " ".join(str(value or "").strip().split())
 
 
+def _normalize_identity_token(value: Any) -> str:
+    text = _normalize_text(value).lower()
+    text = re.sub(r"[^a-z0-9]+", "", text)
+    return text or "unknown"
+
+
+def _record_capacity_mw(record: LicenseRecord) -> float:
+    raw = (
+        record.metadata.get("capacity_mw")
+        or record.metadata.get("Capacity (MW)")
+        or record.metadata.get("column_2")
+    )
+    text = _normalize_text(raw).replace(",", "")
+    if not text:
+        return 0.0
+
+    match = re.search(r"[-+]?\d+(?:\.\d+)?", text)
+    if not match:
+        return 0.0
+    try:
+        return round(float(match.group(0)), 3)
+    except ValueError:
+        return 0.0
+
+
+def _canonical_identity_key(record: LicenseRecord) -> str:
+    promoter = (
+        record.metadata.get("promoter")
+        or record.metadata.get("Promoter")
+        or record.metadata.get("column_7")
+        or "unknown"
+    )
+    capacity = _record_capacity_mw(record)
+    license_number = record.license_number if str(record.license_number or "").upper() != "UNKNOWN" else "unknown"
+
+    payload = "|".join(
+        [
+            _normalize_identity_token(record.project_name),
+            _normalize_identity_token(promoter),
+            _normalize_identity_token(license_number),
+            f"{capacity:.3f}",
+            _normalize_identity_token(record.issued_date),
+        ]
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _missing_key_columns(raw_rows: list[dict[str, Any]]) -> list[str]:
+    if not raw_rows:
+        return ["project", "capacity", "promoter"]
+
+    observed = set()
+    for row in raw_rows:
+        for key in row.keys():
+            observed.add(_normalize_text(key).lower())
+
+    checks = {
+        "project": any("project" in key for key in observed),
+        "capacity": any("capacity" in key for key in observed),
+        "promoter": any("promoter" in key for key in observed),
+    }
+    return [name for name, ok in checks.items() if not ok]
+
+
 @dataclass(frozen=True)
 class LicenseRecord:
     """Normalized representation of a license row scraped from DoED."""
@@ -77,8 +148,12 @@ class LicenseRecord:
     metadata: dict[str, Any]
 
     @property
+    def canonical_key(self) -> str:
+        return _canonical_identity_key(self)
+
+    @property
     def project_id(self) -> str:
-        payload = f"{self.project_name}|{self.location}|{self.license_number}"
+        payload = self.canonical_key
         digest = hashlib.sha1(payload.encode("utf-8")).hexdigest()[:10].upper()
         return f"PRJ-{_utc_now().year}-{digest}"
 
@@ -118,12 +193,22 @@ class IncrementalLicenseStore:
                     issued_date TEXT,
                     authority TEXT,
                     license_number TEXT,
+                    canonical_key TEXT,
                     source_url TEXT,
                     metadata_json TEXT,
                     first_seen_at TEXT NOT NULL,
                     last_seen_at TEXT NOT NULL
                 )
                 """
+            )
+            existing_columns = {
+                str(col[1]).lower()
+                for col in connection.execute("PRAGMA table_info(licenses)").fetchall()
+            }
+            if "canonical_key" not in existing_columns:
+                connection.execute("ALTER TABLE licenses ADD COLUMN canonical_key TEXT")
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_licenses_canonical_key ON licenses(canonical_key)"
             )
             connection.execute(
                 """
@@ -143,9 +228,65 @@ class IncrementalLicenseStore:
                 )
                 """
             )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS merge_history (
+                    event_id TEXT PRIMARY KEY,
+                    occurred_at TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    canonical_key TEXT,
+                    incoming_license_key TEXT,
+                    target_license_key TEXT,
+                    details_json TEXT
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS sync_runs (
+                    run_id TEXT PRIMARY KEY,
+                    started_at TEXT NOT NULL,
+                    portal_url TEXT NOT NULL,
+                    fetched_rows INTEGER NOT NULL,
+                    accepted_rows INTEGER NOT NULL,
+                    rejected_rows INTEGER NOT NULL,
+                    inserted_rows INTEGER NOT NULL,
+                    merged_rows INTEGER NOT NULL,
+                    refreshed_rows INTEGER NOT NULL,
+                    emitted_signals INTEGER NOT NULL,
+                    accepted_capacity_mw REAL NOT NULL,
+                    anomaly_level TEXT NOT NULL,
+                    anomaly_reasons_json TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS rejected_rows (
+                    rejection_id TEXT PRIMARY KEY,
+                    occurred_at TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    source_url TEXT,
+                    row_json TEXT
+                )
+                """
+            )
+            ensure_investment_projects_view(connection)
+            ensure_promoter_profile_schema(connection)
             connection.commit()
 
-    def upsert_license(self, record: LicenseRecord, seen_at: datetime) -> datetime:
+    def refresh_promoter_profiles(self) -> int:
+        """Recompute promoter aggregates from persisted license rows."""
+
+        return refresh_promoter_metrics(self.db_path)
+
+    def get_promoter_profile(self, promoter_name: str) -> PromoterProfile | None:
+        """Retrieve promoter profile from materialized metrics view."""
+
+        return get_promoter_profile(self.db_path, promoter_name)
+
+    def upsert_license(self, record: LicenseRecord, seen_at: datetime) -> "UpsertResult":
         seen_at_iso = _isoformat(seen_at)
         with sqlite3.connect(self.db_path) as connection:
             row = connection.execute(
@@ -159,7 +300,7 @@ class IncrementalLicenseStore:
                     """
                     UPDATE licenses
                     SET project_id = ?, project_name = ?, location = ?, license_type = ?,
-                        issued_date = ?, authority = ?, license_number = ?, source_url = ?,
+                        issued_date = ?, authority = ?, license_number = ?, canonical_key = ?, source_url = ?,
                         metadata_json = ?, last_seen_at = ?
                     WHERE license_key = ?
                     """,
@@ -171,6 +312,7 @@ class IncrementalLicenseStore:
                         record.issued_date,
                         record.authority,
                         record.license_number,
+                        record.canonical_key,
                         record.source_url,
                         json.dumps(record.metadata, separators=(",", ":")),
                         seen_at_iso,
@@ -178,15 +320,73 @@ class IncrementalLicenseStore:
                     ),
                 )
                 connection.commit()
-                return first_seen
+                return UpsertResult(first_seen=first_seen, action="refreshed", effective_license_key=record.license_key)
+
+            canonical_match = connection.execute(
+                "SELECT license_key, first_seen_at, metadata_json, license_number FROM licenses WHERE canonical_key = ? ORDER BY first_seen_at ASC LIMIT 1",
+                (record.canonical_key,),
+            ).fetchone()
+
+            if canonical_match:
+                target_license_key = str(canonical_match[0])
+                first_seen = datetime.fromisoformat(str(canonical_match[1]).replace("Z", "+00:00"))
+                existing_metadata = {}
+                try:
+                    existing_metadata = json.loads(str(canonical_match[2]) or "{}")
+                except json.JSONDecodeError:
+                    existing_metadata = {}
+
+                merged_metadata = dict(existing_metadata)
+                merged_metadata.update(record.metadata)
+
+                existing_license_number = str(canonical_match[3] or "UNKNOWN")
+                resolved_license_number = existing_license_number
+                if existing_license_number.upper() == "UNKNOWN" and str(record.license_number or "").upper() != "UNKNOWN":
+                    resolved_license_number = record.license_number
+
+                connection.execute(
+                    """
+                    UPDATE licenses
+                    SET project_id = ?, project_name = ?, location = ?, license_type = ?,
+                        issued_date = ?, authority = ?, license_number = ?, canonical_key = ?, source_url = ?,
+                        metadata_json = ?, last_seen_at = ?
+                    WHERE license_key = ?
+                    """,
+                    (
+                        record.project_id,
+                        record.project_name,
+                        record.location,
+                        record.license_type,
+                        record.issued_date,
+                        record.authority,
+                        resolved_license_number,
+                        record.canonical_key,
+                        record.source_url,
+                        json.dumps(merged_metadata, separators=(",", ":")),
+                        seen_at_iso,
+                        target_license_key,
+                    ),
+                )
+                self._record_merge_event(
+                    connection,
+                    occurred_at=seen_at,
+                    action="merged",
+                    reason="canonical_key_match",
+                    canonical_key=record.canonical_key,
+                    incoming_license_key=record.license_key,
+                    target_license_key=target_license_key,
+                    details={"project_name": record.project_name, "license_number": record.license_number},
+                )
+                connection.commit()
+                return UpsertResult(first_seen=first_seen, action="merged", effective_license_key=target_license_key)
 
             connection.execute(
                 """
                 INSERT INTO licenses (
-                    license_key, project_id, project_name, location, license_type,
+                    license_key, project_id, project_name, location, license_type, canonical_key,
                     issued_date, authority, license_number, source_url, metadata_json,
                     first_seen_at, last_seen_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.license_key,
@@ -194,6 +394,7 @@ class IncrementalLicenseStore:
                     record.project_name,
                     record.location,
                     record.license_type,
+                    record.canonical_key,
                     record.issued_date,
                     record.authority,
                     record.license_number,
@@ -203,8 +404,122 @@ class IncrementalLicenseStore:
                     seen_at_iso,
                 ),
             )
+            self._record_merge_event(
+                connection,
+                occurred_at=seen_at,
+                action="inserted",
+                reason="new_canonical_record",
+                canonical_key=record.canonical_key,
+                incoming_license_key=record.license_key,
+                target_license_key=record.license_key,
+                details={"project_name": record.project_name, "license_number": record.license_number},
+            )
             connection.commit()
-            return seen_at
+            return UpsertResult(first_seen=seen_at, action="inserted", effective_license_key=record.license_key)
+
+    def _record_merge_event(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        occurred_at: datetime,
+        action: str,
+        reason: str,
+        canonical_key: str,
+        incoming_license_key: str,
+        target_license_key: str,
+        details: dict[str, Any],
+    ) -> None:
+        connection.execute(
+            """
+            INSERT INTO merge_history (
+                event_id, occurred_at, action, reason, canonical_key,
+                incoming_license_key, target_license_key, details_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                f"MERGE-{uuid.uuid4().hex[:12].upper()}",
+                _isoformat(occurred_at),
+                action,
+                reason,
+                canonical_key,
+                incoming_license_key,
+                target_license_key,
+                json.dumps(details, separators=(",", ":")),
+            ),
+        )
+
+    def record_rejected_row(self, *, occurred_at: datetime, reason: str, source_url: str, row: dict[str, Any]) -> None:
+        with sqlite3.connect(self.db_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO rejected_rows (rejection_id, occurred_at, reason, source_url, row_json)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    f"REJ-{uuid.uuid4().hex[:12].upper()}",
+                    _isoformat(occurred_at),
+                    reason,
+                    source_url,
+                    json.dumps(row, separators=(",", ":")),
+                ),
+            )
+            connection.commit()
+
+    def get_latest_sync_run(self) -> dict[str, Any] | None:
+        with sqlite3.connect(self.db_path) as connection:
+            row = connection.execute(
+                """
+                SELECT started_at, fetched_rows, accepted_rows, rejected_rows, inserted_rows,
+                       merged_rows, refreshed_rows, emitted_signals, accepted_capacity_mw,
+                       anomaly_level, anomaly_reasons_json
+                FROM sync_runs
+                ORDER BY started_at DESC
+                LIMIT 1
+                """
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "started_at": row[0],
+            "fetched_rows": int(row[1]),
+            "accepted_rows": int(row[2]),
+            "rejected_rows": int(row[3]),
+            "inserted_rows": int(row[4]),
+            "merged_rows": int(row[5]),
+            "refreshed_rows": int(row[6]),
+            "emitted_signals": int(row[7]),
+            "accepted_capacity_mw": float(row[8]),
+            "anomaly_level": str(row[9]),
+            "anomaly_reasons": json.loads(str(row[10]) or "[]"),
+        }
+
+    def record_sync_run(self, *, started_at: datetime, portal_url: str, metrics: dict[str, Any]) -> None:
+        with sqlite3.connect(self.db_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO sync_runs (
+                    run_id, started_at, portal_url, fetched_rows, accepted_rows, rejected_rows,
+                    inserted_rows, merged_rows, refreshed_rows, emitted_signals,
+                    accepted_capacity_mw, anomaly_level, anomaly_reasons_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    f"SYNC-{uuid.uuid4().hex[:12].upper()}",
+                    _isoformat(started_at),
+                    portal_url,
+                    int(metrics.get("fetched_rows", 0)),
+                    int(metrics.get("accepted_rows", 0)),
+                    int(metrics.get("rejected_rows", 0)),
+                    int(metrics.get("inserted_rows", 0)),
+                    int(metrics.get("merged_rows", 0)),
+                    int(metrics.get("refreshed_rows", 0)),
+                    int(metrics.get("emitted_signals", 0)),
+                    float(metrics.get("accepted_capacity_mw", 0.0)),
+                    str(metrics.get("anomaly_level", "ok")),
+                    json.dumps(metrics.get("anomaly_reasons", []), separators=(",", ":")),
+                ),
+            )
+            connection.commit()
 
     def has_emitted_signal(self, license_key: str) -> bool:
         with sqlite3.connect(self.db_path) as connection:
@@ -272,6 +587,46 @@ class IncrementalLicenseStore:
             connection.commit()
 
 
+@dataclass(frozen=True)
+class UpsertResult:
+    first_seen: datetime
+    action: str
+    effective_license_key: str
+
+
+@dataclass(frozen=True)
+class NormalizationOutcome:
+    records: list[LicenseRecord]
+    rejected_rows: list[tuple[str, dict[str, Any]]]
+
+
+def ensure_investment_projects_view(connection: sqlite3.Connection) -> None:
+    """Create curated project view used by investment analysis and dashboard."""
+
+    connection.execute("DROP VIEW IF EXISTS investment_projects")
+    connection.execute(
+        """
+        CREATE VIEW investment_projects AS
+        SELECT
+            license_key,
+            canonical_key,
+            project_id,
+            project_name,
+            location,
+            license_type,
+            issued_date,
+            authority,
+            license_number,
+            source_url,
+            metadata_json,
+            first_seen_at,
+            last_seen_at
+        FROM licenses
+        WHERE lower(coalesce(license_type, '')) = 'construction_license'
+        """
+    )
+
+
 class DoEDScraper:
     """Playwright-powered DoED scraper with stealth and resilient retries."""
 
@@ -299,19 +654,65 @@ class DoEDScraper:
         24 hours ago.
         """
 
-        raw_rows = await self._scrape_rows_with_retries()
-        records = self._normalize_rows(raw_rows)
-        signals = build_incremental_signals(records, self.store)
-        return signals
+        started_at = _utc_now()
+        try:
+            raw_rows = await self._scrape_rows_with_retries()
+            normalized = self._normalize_rows(raw_rows)
+            for reason, raw_row in normalized.rejected_rows:
+                self.store.record_rejected_row(
+                    occurred_at=started_at,
+                    reason=reason,
+                    source_url=self.portal_url,
+                    row=raw_row,
+                )
+
+            metrics = {
+                "fetched_rows": len(raw_rows),
+                "accepted_rows": len(normalized.records),
+                "rejected_rows": len(normalized.rejected_rows),
+                "inserted_rows": 0,
+                "merged_rows": 0,
+                "refreshed_rows": 0,
+                "emitted_signals": 0,
+                "accepted_capacity_mw": round(sum(_record_capacity_mw(r) for r in normalized.records), 3),
+                "anomaly_level": "ok",
+                "anomaly_reasons": [],
+                "missing_key_columns": _missing_key_columns(raw_rows),
+            }
+
+            signals = build_incremental_signals(normalized.records, self.store, metrics=metrics)
+            metrics["emitted_signals"] = len(signals)
+            self._apply_sync_anomaly_checks(metrics)
+            self.store.record_sync_run(started_at=started_at, portal_url=self.portal_url, metrics=metrics)
+            return signals
+        except Exception as exc:
+            failure_metrics = {
+                "fetched_rows": 0,
+                "accepted_rows": 0,
+                "rejected_rows": 0,
+                "inserted_rows": 0,
+                "merged_rows": 0,
+                "refreshed_rows": 0,
+                "emitted_signals": 0,
+                "accepted_capacity_mw": 0.0,
+                "anomaly_level": "critical",
+                "anomaly_reasons": [f"Sync execution failed: {exc}"],
+            }
+            try:
+                self.store.record_sync_run(started_at=started_at, portal_url=self.portal_url, metrics=failure_metrics)
+            except Exception as metrics_exc:
+                LOGGER.warning("Failed to persist sync failure metrics: %s", metrics_exc)
+            raise
 
     async def _scrape_rows_with_retries(self) -> list[dict[str, Any]]:
         last_error: Exception | None = None
         for attempt in range(1, self.max_retries + 1):
             try:
                 return await self._scrape_rows_once()
-            except (PlaywrightTimeoutError, PlaywrightError) as exc:
+            except Exception as exc:
                 last_error = exc
-                if not _is_transient_ssl_error(exc) and attempt == self.max_retries:
+                retryable = isinstance(exc, (PlaywrightTimeoutError, PlaywrightError)) or _is_retryable_sync_error(exc)
+                if (not retryable) or attempt == self.max_retries:
                     raise
 
                 sleep_seconds = min(2**attempt + random.random(), 15)
@@ -461,13 +862,61 @@ class DoEDScraper:
             """
         )
 
-    def _normalize_rows(self, raw_rows: list[dict[str, Any]]) -> list[LicenseRecord]:
+    def _normalize_rows(self, raw_rows: list[dict[str, Any]]) -> NormalizationOutcome:
         normalized: list[LicenseRecord] = []
+        rejected_rows: list[tuple[str, dict[str, Any]]] = []
         for row in raw_rows:
             parsed = _parse_row_to_license_record(row, self.portal_url)
-            if parsed:
+            if parsed and parsed.license_type.lower() == "construction_license":
                 normalized.append(parsed)
-        return normalized
+                continue
+
+            reason = "parse_failed_or_filtered"
+            if parsed and parsed.license_type.lower() != "construction_license":
+                reason = "filtered_non_construction_license"
+            rejected_rows.append((reason, row))
+
+        return NormalizationOutcome(records=normalized, rejected_rows=rejected_rows)
+
+    def _apply_sync_anomaly_checks(self, metrics: dict[str, Any]) -> None:
+        reasons: list[str] = []
+        level = "ok"
+
+        fetched_rows = int(metrics.get("fetched_rows", 0))
+        accepted_rows = int(metrics.get("accepted_rows", 0))
+        accepted_capacity = float(metrics.get("accepted_capacity_mw", 0.0))
+
+        if fetched_rows == 0:
+            reasons.append("No rows fetched from source page.")
+        if accepted_rows == 0:
+            reasons.append("No rows accepted after normalization filters.")
+        if fetched_rows > 0 and (accepted_rows / fetched_rows) < 0.4:
+            reasons.append("Low acceptance ratio below 40%.")
+        missing_key_columns = list(metrics.get("missing_key_columns", []))
+        if missing_key_columns:
+            reasons.append("Missing key columns: " + ", ".join(missing_key_columns))
+
+        previous = self.store.get_latest_sync_run()
+        if previous:
+            prev_accepted = int(previous.get("accepted_rows", 0))
+            if prev_accepted > 0:
+                delta_ratio = abs(accepted_rows - prev_accepted) / prev_accepted
+                if delta_ratio >= 0.25:
+                    reasons.append(f"Accepted rows changed by {delta_ratio * 100:.1f}% from previous run.")
+
+            prev_capacity = float(previous.get("accepted_capacity_mw", 0.0))
+            if prev_capacity > 0:
+                cap_delta_ratio = abs(accepted_capacity - prev_capacity) / prev_capacity
+                if cap_delta_ratio >= 0.15:
+                    reasons.append(f"Accepted MW changed by {cap_delta_ratio * 100:.1f}% from previous run.")
+
+        if reasons:
+            level = "warning"
+            if len(reasons) >= 3 or accepted_rows == 0:
+                level = "critical"
+
+        metrics["anomaly_level"] = level
+        metrics["anomaly_reasons"] = reasons
 
 
 def _is_transient_ssl_error(exc: Exception) -> bool:
@@ -482,6 +931,23 @@ def _is_transient_ssl_error(exc: Exception) -> bool:
         "net::err",
     ]
     return any(token in text for token in ssl_tokens)
+
+
+def _is_retryable_sync_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    retryable_tokens = [
+        "timeout",
+        "timed out",
+        "connection reset",
+        "connection aborted",
+        "temporarily unavailable",
+        "try again",
+        "econnreset",
+        "enetdown",
+        "ehostunreach",
+        "database is locked",
+    ]
+    return _is_transient_ssl_error(exc) or any(token in text for token in retryable_tokens)
 
 
 def _parse_row_to_license_record(row: dict[str, Any], source_url: str) -> LicenseRecord | None:
@@ -703,6 +1169,7 @@ def build_incremental_signals(
     *,
     now: datetime | None = None,
     lookback_hours: int = 24,
+    metrics: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Return only signals for licenses absent in DB 24h ago.
 
@@ -715,13 +1182,27 @@ def build_incremental_signals(
     output_signals: list[dict[str, Any]] = []
 
     for record in records:
-        first_seen = store.upsert_license(record, effective_now)
-        already_emitted = store.has_emitted_signal(record.license_key)
+        upsert = store.upsert_license(record, effective_now)
+        first_seen = upsert.first_seen
+        already_emitted = store.has_emitted_signal(upsert.effective_license_key)
+
+        if metrics is not None:
+            action_key = f"{upsert.action}_rows"
+            metrics[action_key] = int(metrics.get(action_key, 0)) + 1
+            if upsert.action == "inserted":
+                metrics["inserted_rows"] = int(metrics.get("inserted_rows", 0)) + 1
+            elif upsert.action == "merged":
+                metrics["merged_rows"] = int(metrics.get("merged_rows", 0)) + 1
+            elif upsert.action == "refreshed":
+                metrics["refreshed_rows"] = int(metrics.get("refreshed_rows", 0)) + 1
 
         if first_seen >= cutoff and not already_emitted:
             signal = _build_license_discovered_signal(record, effective_now)
             output_signals.append(signal)
-            store.mark_signal_emitted(record.license_key, signal, effective_now)
+            store.mark_signal_emitted(upsert.effective_license_key, signal, effective_now)
+
+            # Keep promoter profile view in sync for downstream audit scoring.
+            store.refresh_promoter_profiles()
 
     return output_signals
 
@@ -816,15 +1297,135 @@ def run_incremental_doed_sync_sync(
 ) -> list[dict[str, Any]]:
     """Synchronous wrapper for CLI/schedulers that are not async-native."""
 
-    return asyncio.run(
-        run_incremental_doed_sync(
-            portal_url=portal_url,
-            sqlite_path=sqlite_path,
-            timeout_ms=timeout_ms,
-            max_retries=max_retries,
-            headless=headless,
+    last_error: Exception | None = None
+    for attempt in range(1, max_retries + 1):
+        try:
+            return asyncio.run(
+                run_incremental_doed_sync(
+                    portal_url=portal_url,
+                    sqlite_path=sqlite_path,
+                    timeout_ms=timeout_ms,
+                    max_retries=max_retries,
+                    headless=headless,
+                )
+            )
+        except Exception as exc:
+            last_error = exc
+            if attempt == max_retries or not _is_retryable_sync_error(exc):
+                raise
+
+            sleep_seconds = min(2**attempt + random.random(), 20)
+            LOGGER.warning(
+                "DoED sync cycle attempt %s/%s failed (%s). Retrying in %.2fs",
+                attempt,
+                max_retries,
+                exc,
+                sleep_seconds,
+            )
+            sleep(sleep_seconds)
+
+    if last_error:
+        raise RuntimeError("DoED sync failed after all retries") from last_error
+    return []
+
+
+def get_recent_sync_runs(sqlite_path: str | Path, limit: int = 14) -> list[dict[str, Any]]:
+    db_path = Path(sqlite_path)
+    if not db_path.exists():
+        return []
+
+    with sqlite3.connect(db_path) as connection:
+        rows = connection.execute(
+            """
+            SELECT started_at, fetched_rows, accepted_rows, rejected_rows, inserted_rows,
+                   merged_rows, refreshed_rows, emitted_signals, accepted_capacity_mw,
+                   anomaly_level, anomaly_reasons_json
+            FROM sync_runs
+            ORDER BY started_at DESC
+            LIMIT ?
+            """,
+            (int(limit),),
+        ).fetchall()
+
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        out.append(
+            {
+                "started_at": row[0],
+                "fetched_rows": int(row[1]),
+                "accepted_rows": int(row[2]),
+                "rejected_rows": int(row[3]),
+                "inserted_rows": int(row[4]),
+                "merged_rows": int(row[5]),
+                "refreshed_rows": int(row[6]),
+                "emitted_signals": int(row[7]),
+                "accepted_capacity_mw": float(row[8]),
+                "anomaly_level": str(row[9]),
+                "anomaly_reasons": json.loads(str(row[10]) or "[]"),
+            }
         )
-    )
+    return out
+
+
+def get_recent_merge_history(sqlite_path: str | Path, limit: int = 50) -> list[dict[str, Any]]:
+    db_path = Path(sqlite_path)
+    if not db_path.exists():
+        return []
+
+    with sqlite3.connect(db_path) as connection:
+        rows = connection.execute(
+            """
+            SELECT occurred_at, action, reason, canonical_key, incoming_license_key, target_license_key, details_json
+            FROM merge_history
+            ORDER BY occurred_at DESC
+            LIMIT ?
+            """,
+            (int(limit),),
+        ).fetchall()
+
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        out.append(
+            {
+                "occurred_at": row[0],
+                "action": str(row[1]),
+                "reason": str(row[2]),
+                "canonical_key": str(row[3] or ""),
+                "incoming_license_key": str(row[4] or ""),
+                "target_license_key": str(row[5] or ""),
+                "details": json.loads(str(row[6]) or "{}"),
+            }
+        )
+    return out
+
+
+def get_recent_rejections(sqlite_path: str | Path, limit: int = 50) -> list[dict[str, Any]]:
+    db_path = Path(sqlite_path)
+    if not db_path.exists():
+        return []
+
+    with sqlite3.connect(db_path) as connection:
+        rows = connection.execute(
+            """
+            SELECT occurred_at, reason, source_url, row_json
+            FROM rejected_rows
+            ORDER BY occurred_at DESC
+            LIMIT ?
+            """,
+            (int(limit),),
+        ).fetchall()
+
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        out.append(
+            {
+                "occurred_at": row[0],
+                "reason": str(row[1]),
+                "source_url": str(row[2] or ""),
+                "row": json.loads(str(row[3]) or "{}"),
+            }
+        )
+    return out
 
 
 # Compatibility aliases for orchestrator wiring.

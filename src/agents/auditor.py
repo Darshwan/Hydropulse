@@ -8,6 +8,7 @@ import os
 from typing import Dict, Any, Optional
 from src.agents.base_agent import BaseAgent
 from src.company_research import CompanyResearchTool
+from src.doed_scraper import SignalStore
 from src.llm_client import GroqLLMClient
 
 
@@ -19,6 +20,7 @@ class AuditorAgent(BaseAgent):
         llm_client = llm_client or GroqLLMClient(model=os.getenv("LLM_MODEL", "llama-3.3-70b-versatile"))
         super().__init__(name="auditor", llm_client=llm_client)
         self.research_tool = CompanyResearchTool()
+        self.signal_db_path = os.getenv("HYDROPULSE_SIGNAL_DB", "data/hydropulse.sqlite")
     
     def system_prompt(self) -> str:
         """Return Auditor system prompt."""
@@ -88,6 +90,19 @@ Respond ONLY with valid JSON, no other text.
         
         # Step 3: Get LLM analysis
         auditor_analysis = self._call_llm(analysis_message, use_json=True)
+
+        promoter_profile = self._load_promoter_profile(promoter)
+        deterministic_reliability = promoter_profile.get("promoter_reliability_score", 0.5)
+        llm_track = float(auditor_analysis.get("track_record_score", 0.5) or 0.5)
+        blended_track_record = round((llm_track * 0.7) + (deterministic_reliability * 0.3), 4)
+
+        auditor_analysis.update(promoter_profile)
+        auditor_analysis["track_record_score_llm"] = round(llm_track, 4)
+        auditor_analysis["track_record_score"] = blended_track_record
+        auditor_analysis["track_record_blend_weights"] = {
+            "llm": 0.7,
+            "promoter_profile": 0.3,
+        }
         
         # Step 4: Enrich state with findings
         state["auditor_findings"] = auditor_analysis
@@ -99,6 +114,41 @@ Respond ONLY with valid JSON, no other text.
         print(f"   Recommendation: {auditor_analysis.get('recommendation', 'N/A')}")
         
         return state
+
+    def _load_promoter_profile(self, promoter: str) -> Dict[str, Any]:
+        """Load deterministic promoter profile metrics from local SQLite."""
+
+        try:
+            store = SignalStore(self.signal_db_path)
+            store.refresh_promoter_profiles()
+            profile = store.get_promoter_profile(promoter)
+        except Exception:
+            profile = None
+
+        if profile is None:
+            return {
+                "promoter_success_rate": 0.0,
+                "promoter_total_licensed_mw": 0.0,
+                "promoter_completed_mw": 0.0,
+                "promoter_total_projects": 0,
+                "promoter_completed_projects": 0,
+                "promoter_delayed_construction_projects": 0,
+                "promoter_reliability_score": 0.35,
+                "promoter_reliability_band": "low",
+                "promoter_profile_refreshed_at": None,
+            }
+
+        return {
+            "promoter_success_rate": profile.success_rate,
+            "promoter_total_licensed_mw": profile.total_licensed_mw,
+            "promoter_completed_mw": profile.completed_mw,
+            "promoter_total_projects": profile.total_projects,
+            "promoter_completed_projects": profile.completed_projects,
+            "promoter_delayed_construction_projects": profile.delayed_construction_projects,
+            "promoter_reliability_score": profile.reliability_score,
+            "promoter_reliability_band": profile.reliability_band,
+            "promoter_profile_refreshed_at": profile.refreshed_at,
+        }
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ from src.doed_scraper import IncrementalScraper, SignalStore
 from src.agents.auditor import AuditorAgent
 from src.agents.skeptic import SkepticAgent
 from src.agents.gp import GPAgent
+from src.financial.nepse_market import enrich_project_with_nepse
 from src.llm_client import GroqLLMClient
 
 
@@ -151,8 +152,9 @@ class HydroPulseOrchestrator:
             raw,
             ["estimated_capex_millions", "capex_millions", "capex", "estimated_capex"],
         )
+        project_type = self._infer_project_type(raw, payload)
 
-        return {
+        project = {
             "project_id": signal.get("project_id", ""),
             "project_name": payload.get("project_name", "Unknown"),
             "location": payload.get("location", "Unknown"),
@@ -165,11 +167,35 @@ class HydroPulseOrchestrator:
             "status": raw.get("status", "active"),
             "promoter": promoter,
             "estimated_capex_millions": self._to_float(capex_raw, default=0.0),
+            "project_type": project_type,
             "source": signal.get("source", "DoED_Database"),
             "discovered_date": signal.get("timestamp"),
             "license_number": payload.get("license_number"),
             "source_url": payload.get("source_url"),
         }
+
+        return enrich_project_with_nepse(project)
+
+    def _infer_project_type(self, raw: dict[str, Any], payload: dict[str, Any]) -> str:
+        """Infer project type for phase-1 financial modeling."""
+
+        combined = " ".join(
+            [
+                str(self._pick_first(raw, ["project_type", "plant_type", "type", "scheme_type"]) or ""),
+                str(payload.get("license_type", "") or ""),
+                str(payload.get("project_name", "") or ""),
+            ]
+        ).lower()
+
+        if "peaking" in combined:
+            return "peaking_ror"
+        if "pror" in combined:
+            return "ror"
+        if "ror" in combined or "run of river" in combined or "run-off-river" in combined or "run off river" in combined:
+            return "ror"
+        if "construction" in str(payload.get("license_type", "") or "").lower():
+            return "ror"
+        return "unknown"
 
     def _pick_first(self, values: dict[str, Any], keys: list[str]) -> Any:
         """Return first available non-empty value for key candidates."""
@@ -265,9 +291,11 @@ class HydroPulseOrchestrator:
             Final state dict with all findings
         """
         # Initialize state
+        initial_project = enrich_project_with_nepse(project or {}) if project else {}
+
         initial_state: WorkflowState = {
-            "project": project or {},
-            "project_id": project.get("project_id", "") if project else "",
+            "project": initial_project,
+            "project_id": initial_project.get("project_id", "") if initial_project else "",
             "auditor_findings": None,
             "skeptic_findings": None,
             "investment_memo": None,
