@@ -17,6 +17,7 @@ import json
 import os
 import re
 import unicodedata
+from pathlib import Path
 
 from src.doed_scraper import IncrementalScraper, SignalStore
 from src.agents.auditor import AuditorAgent
@@ -320,17 +321,19 @@ class HydroPulseOrchestrator:
             Dict with file paths
         """
         results = {}
+        output_path = Path(output_dir)
+        output_path.mkdir(parents=True, exist_ok=True)
         
         # Export Investment Memo
         if state.get("investment_memo"):
             memo_path = self.gp.export_memo(
                 state["investment_memo"],
-                f"{output_dir}/investment_memo_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md"
+                str(output_path / f"investment_memo_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md")
             )
             results["memo"] = memo_path
         
         # Export full state as JSON
-        json_path = f"{output_dir}/workflow_state_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+        json_path = str(output_path / f"workflow_state_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json")
         with open(json_path, "w") as f:
             # Convert to serializable format
             output_state = {
