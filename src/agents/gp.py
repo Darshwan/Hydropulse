@@ -5,6 +5,7 @@ Synthesizes Scout, Auditor, and Skeptic findings into an Investment Memo.
 
 import json
 from datetime import datetime
+from pathlib import Path
 from typing import Dict, Any, Optional
 from src.agents.base_agent import BaseAgent
 from src.financial.ppa_calculator import estimate_ppa_revenue
@@ -64,6 +65,11 @@ IMPORTANT: Return ONLY the Markdown memo content. No JSON, no metadata, just Mar
             capacity_mw=project.get("capacity_mw", 0) or 0,
             annual_revenue_nrs=ppa_estimate.annual_revenue_nrs,
         )
+        # Keep the memo honest when CAPEX is not available.
+        est_capex = project.get("estimated_capex_millions")
+        if not est_capex or est_capex == 0:
+            est_capex = "Not disclosed"
+            project["estimated_capex_millions"] = est_capex
 
         hybrid_signal = project.get("hybrid_signal") or {}
         nepse_quote = project.get("nepse_quote") or {}
@@ -77,7 +83,7 @@ PROJECT OVERVIEW:
 - Location: {project.get('location')} ({project.get('country')})
 - Capacity: {project.get('capacity_mw')} MW
 - Promoter: {project.get('promoter')}
-- Estimated CAPEX: NRs {project.get('estimated_capex_millions')}M
+- Estimated CAPEX: {project.get('estimated_capex_millions')}
 - Stage: {project.get('project_stage')}
 
 AUDITOR FINDINGS:
@@ -136,13 +142,18 @@ Output ONLY Markdown content. No other text.
             auditor_findings.get("promoter_reliability_score"),
             default=track_record,
         )
-        risk_score = 1 - self._to_float(skeptic_findings.get("overall_risk_score"), default=0.5)
+        overall_risk_score = self._to_float(skeptic_findings.get("overall_risk_score"), default=0.5)
+        risk_component = 1 - overall_risk_score
+        promoter_score = (track_record * 0.6) + (reliability * 0.4)
         final_score = (
-            financial_score * 0.35
-            + track_record * 0.25
-            + reliability * 0.15
-            + risk_score * 0.25
+            financial_score * 0.40
+            + promoter_score * 0.30
+            + risk_component * 0.30
         ) * 100
+
+        high_risk_penalty_applied = overall_risk_score > 0.75
+        if high_risk_penalty_applied:
+            final_score *= 0.85
         
         # Prepare Investment Memo metadata
         memo_data = {
@@ -155,7 +166,9 @@ Output ONLY Markdown content. No other text.
             "auditor_score": auditor_findings.get("financial_score", 0),
             "track_record_score": round(track_record, 4),
             "promoter_reliability_score": round(reliability, 4),
-            "overall_risk_score": round(1 - risk_score, 4),
+            "promoter_score": round(promoter_score, 4),
+            "overall_risk_score": round(overall_risk_score, 4),
+            "high_risk_penalty_applied": high_risk_penalty_applied,
             "risk_level": skeptic_findings.get("recommendation", "UNKNOWN"),
             "nepse_symbol": project.get("nepse_symbol"),
             "hybrid_signal": hybrid_signal,
@@ -208,9 +221,10 @@ Output ONLY Markdown content. No other text.
         Returns:
             Path to saved file
         """
-        filepath = f"./{filename}"
+        filepath = Path(filename)
+        filepath.parent.mkdir(parents=True, exist_ok=True)
         
-        with open(filepath, "w") as f:
+        with open(filepath, "w", encoding="utf-8") as f:
             # Write header with metadata
             f.write(f"# Investment Memo\n\n")
             f.write(f"**Memo ID:** {memo_data.get('memo_id')}\n")
@@ -223,8 +237,9 @@ Output ONLY Markdown content. No other text.
             # Write memo content
             f.write(memo_data.get("memo_content", ""))
         
-        print(f"📄 Memo exported to {filepath}")
-        return filepath
+        saved_path = str(filepath)
+        print(f"📄 Memo exported to {saved_path}")
+        return saved_path
 
 
 if __name__ == "__main__":

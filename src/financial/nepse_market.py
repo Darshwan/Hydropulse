@@ -8,7 +8,11 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from src.asyncio_compat import ensure_windows_proactor_event_loop
 from nepse import Client
+
+
+ensure_windows_proactor_event_loop()
 
 
 DEFAULT_LICENSE_VALUE_NRS_PER_MW = 33_000_000.0
