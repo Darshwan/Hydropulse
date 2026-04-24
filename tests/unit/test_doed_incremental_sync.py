@@ -1,9 +1,12 @@
 from datetime import UTC, datetime, timedelta
+import pytest
 
-from src.agents.tools.doed_scraper import (
+import src.doed_scraper as scraper_module
+from src.doed_scraper import (
     IncrementalLicenseStore,
     LicenseRecord,
     build_incremental_signals,
+    run_incremental_doed_sync_sync,
 )
 
 
@@ -69,3 +72,42 @@ def test_signal_shape_matches_architecture_contract(tmp_path):
     assert required_keys.issubset(signal.keys())
     assert signal["signal_type"] == "license_discovered"
     assert signal["agent_id"] == "scout"
+
+
+def test_sync_wrapper_retries_on_transient_errors(monkeypatch, tmp_path):
+    calls = {"count": 0}
+
+    async def _flaky_sync(**kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise RuntimeError("request timed out")
+        return [{"signal_id": "SIG-OK"}]
+
+    monkeypatch.setattr(scraper_module, "run_incremental_doed_sync", _flaky_sync)
+    monkeypatch.setattr(scraper_module, "sleep", lambda _: None)
+
+    signals = run_incremental_doed_sync_sync(
+        portal_url="https://doed.gov.np/pages/clhydromorethan1",
+        sqlite_path=tmp_path / "hydropulse.sqlite",
+        max_retries=2,
+        headless=True,
+    )
+
+    assert calls["count"] == 2
+    assert len(signals) == 1
+
+
+def test_sync_wrapper_raises_non_retryable_errors(monkeypatch, tmp_path):
+    async def _hard_failure(**kwargs):
+        raise ValueError("malformed schema")
+
+    monkeypatch.setattr(scraper_module, "run_incremental_doed_sync", _hard_failure)
+    monkeypatch.setattr(scraper_module, "sleep", lambda _: None)
+
+    with pytest.raises(ValueError):
+        run_incremental_doed_sync_sync(
+            portal_url="https://doed.gov.np/pages/clhydromorethan1",
+            sqlite_path=tmp_path / "hydropulse.sqlite",
+            max_retries=3,
+            headless=True,
+        )

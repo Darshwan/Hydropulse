@@ -2,7 +2,7 @@ import sqlite3
 from datetime import UTC, datetime
 
 from dashboard import _deal_verdict
-from src.agents.tools.doed_scraper import (
+from src.doed_scraper import (
     IncrementalLicenseStore,
     LicenseRecord,
     build_incremental_signals,
