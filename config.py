@@ -4,10 +4,12 @@ Loads settings from environment variables.
 """
 
 import os
-from dotenv import load_dotenv
+from pathlib import Path
+
+from src.env_loader import load_env_file
 
 # Load .env file
-load_dotenv()
+load_env_file(Path(__file__).resolve().parent / ".env")
 
 
 class Config:
