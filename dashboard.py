@@ -17,7 +17,7 @@ from src.analytics.promoter_profile import (
     is_completed_status,
     refresh_promoter_metrics,
 )
-from src.agents.tools.doed_scraper import (
+from src.doed_scraper import (
     ensure_investment_projects_view,
     get_recent_merge_history,
     get_recent_rejections,
@@ -372,9 +372,10 @@ def _get_cached_nepse_quote(symbol: str) -> tuple[NepseQuote | None, str, float 
 def _project_data_quality(selected_project: pd.Series) -> tuple[float, str, list[str]]:
     lat = selected_project.get("latitude")
     lon = selected_project.get("longitude")
+    capacity = _coerce_float(selected_project.get("capacity_mw"))
     checks = {
         "Promoter present": bool(str(selected_project.get("promoter") or "").strip()),
-        "Capacity present": float(selected_project.get("capacity_mw") or 0) > 0,
+        "Capacity present": bool(capacity is not None and capacity > 0),
         "Coordinates present": bool(pd.notna(lat) and pd.notna(lon)),
         "Issued date present": str(selected_project.get("issued_date") or "").strip().lower() not in {"", "unknown"},
         "License number present": str(selected_project.get("license_number") or "").strip().upper() not in {"", "UNKNOWN"},
