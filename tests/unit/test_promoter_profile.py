@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 
-from src.agents.tools.doed_scraper import IncrementalLicenseStore, LicenseRecord
+from src.doed_scraper import IncrementalLicenseStore, LicenseRecord
 from src.analytics.promoter_profile import (
     canonicalize_promoter_name,
     get_promoter_profile,
